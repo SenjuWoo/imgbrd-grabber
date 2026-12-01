@@ -360,6 +360,17 @@ TEST_CASE("Legacy overlapping ratings retain favorites and a recoverable backup"
 		REQUIRE(restored.entry(key, collection).notes == "Keep scoped note");
 		REQUIRE(restored.collections().first().id == collection);
 	}
+	{
+		// Every restore keeps a copy of the Library it replaced; only the three newest stay.
+		const QString target = directory.filePath("repeated.sqlite");
+		LibraryStore repeated(target);
+		REQUIRE(repeated.isReady());
+		for (int i = 0; i < 5; ++i) {
+			REQUIRE(repeated.restoreFrom(restoreCopy));
+		}
+		REQUIRE(QDir(directory.path()).entryList({"repeated.sqlite.before-restore-*.bak"}, QDir::Files).size() == 3);
+		REQUIRE(QDir(directory.path()).entryList({"restore.sqlite.before-restore-*.bak"}, QDir::Files).size() == 1);
+	}
 	REQUIRE(incoming.open(QIODevice::ReadOnly));
 	REQUIRE(incoming.readAll() == incomingBytes); // Restore validation must not modify the supplied backup.
 }

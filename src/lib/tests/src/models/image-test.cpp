@@ -8,6 +8,7 @@
 #include <QTemporaryFile>
 #include <QTemporaryDir>
 #include "custom-network-access-manager.h"
+#include "downloader/extension-rotator.h"
 #include "loader/token.h"
 #include "models/image.h"
 #include "models/image-factory.h"
@@ -127,6 +128,30 @@ TEST_CASE("Image")
 		REQUIRE_FALSE(uninitialized.isValid());
 	}
 
+	SECTION("Extension rotation")
+	{
+		settings->setValue("extensionRotationStatic", QStringList { "jpg", "png" });
+		settings->setValue("extensionRotationAnimated", QStringList { "gif", "apng" });
+		settings->setValue("extensionRotationVideo", QStringList { "mp4", "webm" });
+
+		const auto &[ext, tags, expected] = GENERATE(Catch::Generators::table<QString, QString, QString>({
+			{ "jpg", "", "png" },
+			{ "gif", "animated", "apng" },
+			{ "mp4", "", "webm" },
+			{ "webm", "", "mp4" },
+			{ "webm", "animated", "mp4" },
+		}));
+		CAPTURE(ext, tags);
+
+		details["ext"] = ext;
+		details["file_url"] = "https://test.com/img/file." + ext;
+		details["tags_general"] = tags;
+		img = ImageFactory::build(site, details, profile);
+
+		REQUIRE(img->extensionRotator()->next() == expected);
+		REQUIRE(img->extensionRotator()->next().isEmpty());
+	}
+
 	SECTION("Copy")
 	{
 		Image clone = *img;
@@ -134,6 +159,21 @@ TEST_CASE("Image")
 		REQUIRE(clone.tokens(profile) == img->tokens(profile));
 		REQUIRE(clone.parentSite() == img->parentSite());
 		REQUIRE(clone.parentUrl() == img->parentUrl());
+	}
+
+	SECTION("HTML-encoded name")
+	{
+		details["name"] = "Tom&#x20;&amp;&#x20;Jerry";
+		img = ImageFactory::build(site, details, profile);
+		REQUIRE(img->name() == QString("Tom & Jerry"));
+
+		QJsonObject json;
+		img->write(json);
+		json["name"] = "Rock&#x20;&amp;&#x20;Roll";
+
+		Image restored(profile);
+		REQUIRE(restored.read(json, profile->getSites()));
+		REQUIRE(restored.name() == QString("Rock & Roll"));
 	}
 
 	SECTION("HasTag")

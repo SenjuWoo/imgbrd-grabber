@@ -123,6 +123,7 @@ class Site : public QObject
 		bool autoLogin() const;
 		bool isLoggedIn(bool unknown = false, bool pending = false) const;
 		bool canTestLogin() const;
+		bool hasLoginCredentials() const;
 		QString fixLoginUrl(QString url) const;
 
 	public slots:
@@ -158,6 +159,7 @@ class Site : public QObject
 		Auth *m_auth;
 		LoginStatus m_loggedIn = LoginStatus::Unknown;
 		bool m_autoLogin;
+		bool m_loginSkipped = false;
 };
 
 Q_DECLARE_METATYPE(Site::LoginResult)

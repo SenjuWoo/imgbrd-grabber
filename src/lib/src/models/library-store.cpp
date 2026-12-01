@@ -1118,6 +1118,26 @@ bool LibraryStore::backupTo(const QString &path)
 	return execute("VACUUM INTO ?", {QFileInfo(path).absoluteFilePath()});
 }
 
+/**
+ * Keep only the newest copies a restore made of the Library it replaced, so restores do not pile up in the profile.
+ * The time stamp in the name sorts them oldest first.
+ */
+static void pruneRestoreBackups(const QString &backup, int keep = 3)
+{
+	const QFileInfo info(backup);
+	const int marker = info.fileName().indexOf(QLatin1String(".before-restore-"));
+	if (marker <= 0) {
+		return;
+	}
+	QDir dir = info.absoluteDir();
+	const QStringList backups = dir.entryList({ info.fileName().left(marker) + ".before-restore-*.bak" }, QDir::Files, QDir::Name);
+	for (int i = 0; i < backups.count() - keep; ++i) {
+		if (!dir.remove(backups[i])) {
+			log(QStringLiteral("Could not remove old Library restore backup '%1'").arg(dir.filePath(backups[i])), Logger::Warning);
+		}
+	}
+}
+
 bool LibraryStore::restoreFrom(const QString &path)
 {
 	const QFileInfo incoming(path);
@@ -1160,6 +1180,7 @@ bool LibraryStore::restoreFrom(const QString &path)
 			&& execute("SELECT path,image_key FROM local_files LIMIT 0") && execute("SELECT source_key,image_key FROM source_links LIMIT 0");
 		if (m_ready) {
 			m_error.clear(); emit imageChanged(QString()); emit collectionsChanged();
+			pruneRestoreBackups(backup);
 		}
 		return m_ready;
 	}
@@ -1200,6 +1221,7 @@ bool LibraryStore::restoreFrom(const QString &path)
 	if (!execute("DETACH DATABASE library_restore")) {
 		return false;
 	}
+	pruneRestoreBackups(backup);
 	emit imageChanged(QString());
 	emit collectionsChanged();
 	return true;

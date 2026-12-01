@@ -155,6 +155,14 @@ npm test -- --runInBand
 
 `build-local.ps1` builds the GUI/CLI, runs the existing C++ and site tests, and stages a clean portable package with a commit and per-file hash manifest. Linux/macOS build instructions remain in the [upstream documentation](https://www.bionus.org/imgbrd-grabber/docs/compilation.html). The [Build workflow](.github/workflows/build.yml) checks Windows, Linux, macOS, Android, formatting, coverage, and site adapters. Published artifacts must come from the same commit whose required checks succeeded.
 
+## Changes in 7.22.6
+
+- **Up to date with upstream Grabber (December 2026).** Brings in the 31 upstream changes since September: a separate extension list for videos (*Video media* under Extension rotation in Options), skipped details loading when a file is only copied, Zerochan reading and throttling, E-Hentai pagination links, WallHaven resolution filters, HTML entities decoded in picture names, favorite thumbnails that fit and match, a crash on an empty tag condition, and lazily loaded completion sounds. Where upstream fixed something this edition had already fixed (rate-limit retries, empty tag conditions, reentrant batch downloads), the existing fix stays and upstream's tests were folded in.
+- **Videos never fall back to stills.** The new video extension list still drops `jpg`/`png`/`gif` if a profile lists them, so a failed video download cannot save its thumbnail instead.
+- **No pointless logins at start.** A source that can log in but has no user name, password, key or cookies no longer sends a login request at every start just to fail. *Test* in the source settings still tries, and saving credentials makes the next start log in.
+- **Library restores tidy up.** Each restore keeps a copy of the Library it replaced; only the three newest copies are kept now.
+- **Security.** Site-script development dependencies updated (glob 14.0.7, minimatch 11.0.10, cross-spawn 7.1.2, ts-jest 29.4.15); `npm audit` reports nothing.
+
 ## Changes in 7.22.5
 
 - **rule34.xxx pictures download again.** A picture from an HTML listing has a file address guessed from its thumbnail, which is wrong for PNGs, GIFs and videos. The fallback asked rule34.xxx's JSON API for the post, which refuses anonymous requests with a bare text reply, and the reader threw `TypeError: Type error`, so the download stopped. The refusal is now recognized: the post is read from the site's own post page, and later pictures go there directly. The JSON reader also returns the real file address when the API answers, which it never did before.
