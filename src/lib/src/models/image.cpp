@@ -108,7 +108,7 @@ Image::Image(Site *site, QMap<QString, QString> details, QVariantMap identity, Q
 	// Other details
 	m_isGallery = details.contains("type") && details["type"] == "gallery";
 	m_md5 = details.contains("md5") ? details["md5"] : "";
-	m_name = details.contains("name") ? details["name"] : "";
+	m_name = details.contains("name") ? decodeHtmlEntities(details["name"]) : "";
 	m_search = parent != nullptr ? parent->search() : (details.contains("search") ? details["search"].split(' ') : QStringList());
 	m_id = details.contains("id") ? details["id"].toULongLong() : 0;
 	m_sources = details.contains("sources") ? details["sources"].split('\n') : (details.contains("source") ? QStringList { details["source"] } : QStringList());
@@ -289,13 +289,16 @@ void Image::init()
 	// Setup extension rotator
 	static const QStringList defaultExtensionsStatic { "jpg", "png", "gif", "jpeg", "webm", "swf", "mp4" };
 	static const QStringList defaultExtensionsAnimated { "mp4", "webm", "gif", "jpg", "png", "jpeg", "swf" };
+	static const QStringList defaultExtensionsVideo { "mp4", "webm" };
 	const bool animated = hasTag("gif") || hasTag("animated_gif") || hasTag("mp4") || hasTag("animated_png") || hasTag("webm") || hasTag("animated") || hasTag("video");
-	QStringList extensions = animated
-		? m_settings->value("extensionRotationAnimated", defaultExtensionsAnimated).toStringList()
-		: m_settings->value("extensionRotationStatic", defaultExtensionsStatic).toStringList();
+	QStringList extensions = isVideo()
+		? m_settings->value("extensionRotationVideo", defaultExtensionsVideo).toStringList()
+		: animated
+			? m_settings->value("extensionRotationAnimated", defaultExtensionsAnimated).toStringList()
+			: m_settings->value("extensionRotationStatic", defaultExtensionsStatic).toStringList();
 	if (isVideo()) {
-		// A video must never fall back to a still image: the retry would succeed
-		// with the thumbnail and save a JPEG in place of the video.
+		// A video must never fall back to a still image, even if the user's video list names one:
+		// the retry would succeed with the thumbnail and save a JPEG in place of the video.
 		extensions = ExtensionRotator::withoutStillImages(extensions);
 	}
 	m_extensionRotator = new ExtensionRotator(getExtension(m_url), extensions, this);
@@ -435,7 +438,7 @@ bool Image::read(const QJsonObject &json, const QMap<QString, Site*> &sites)
 	m_isGallery = json["is_gallery"].toBool();
 	m_galleryCount = json["gallery_count"].toInt(-1);
 	m_position = json["position"].toInt();
-	m_name = json["name"].toString();
+	m_name = decodeHtmlEntities(json["name"].toString());
 	m_id = json["id"].toString().toULongLong();
 	m_md5 = json["md5"].toString();
 

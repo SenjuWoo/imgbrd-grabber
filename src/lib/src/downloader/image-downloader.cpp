@@ -6,6 +6,7 @@
 #include <QSize>
 #include <QTimer>
 #include <QUuid>
+#include <algorithm>
 #include <utility>
 #include "extension-rotator.h"
 #include "file-downloader.h"
@@ -35,6 +36,23 @@ static void addMd5(Profile *profile, const QString &path)
 	f.close();
 
 	profile->addMd5(hash.result().toHex(), path);
+}
+
+
+/**
+ * Register existing destination files that may be missing from the MD5 database.
+ * Trust paths already registered for the source MD5, otherwise hash the existing file,
+ * since a filename collision does not mean it contains the requested image.
+ */
+static void registerExistingFiles(Profile *profile, const QString &md5, const QStringList &paths)
+{
+	QStringList registered = profile->md5Exists(md5);
+	std::transform(registered.begin(), registered.end(), registered.begin(), QDir::toNativeSeparators);
+	for (const QString &path : paths) {
+		if (!registered.contains(QDir::toNativeSeparators(path))) {
+			addMd5(profile, path);
+		}
+	}
 }
 
 
@@ -90,6 +108,14 @@ void ImageDownloader::save()
 	const QStringList paths = m_image->paths(m_filename, m_path, m_count);
 	const QString md5Path = !filenameNeedExactTags && !paths.isEmpty() ? paths.first() : QString();
 
+	// Existing destinations do not run post-save commands or write metadata, so they do not need details.
+	const bool blacklistNeedTags = m_blacklist != nullptr && !m_blacklist->isEmpty() && m_image->tags().isEmpty();
+	if (!m_force && !blacklistNeedTags && !filenameNeedExactTags && !m_filename.needTemporaryFile(m_image->tokens(m_profile)) && !paths.isEmpty()
+		&& std::all_of(paths.constBegin(), paths.constEnd(), [](const QString &path) { return QFile::exists(path); })) {
+		loadedSave(Image::LoadTagsResult::Ok);
+		return;
+	}
+
 	// We don't need to load the image details of files already in the MD5 list and that should be skipped
 	const QString md5action = m_profile->md5Action(m_image->md5(), md5Path).first;
 	if (md5action == "ignore" && !m_force) {
@@ -97,9 +123,12 @@ void ImageDownloader::save()
 		return;
 	}
 
-	// Always load details if the API doesn't provide the file URL in the listing page
+	// A local MD5 duplicate does not need a file URL, but may still need details for naming or post-save operations.
+	const bool reuseFile = !m_force && m_size != Image::Size::Thumbnail && !md5Path.isEmpty()
+		&& !m_filename.needTemporaryFile(m_image->tokens(m_profile))
+		&& (md5action == "copy" || md5action == "move" || md5action == "link" || md5action == "hardlink");
 	const QStringList forcedTokens = m_image->parentSite()->getApis().first()->forcedTokens();
-	const bool needFileUrl = forcedTokens.contains("*") || forcedTokens.contains("file_url");
+	const bool needFileUrl = !reuseFile && (forcedTokens.contains("*") || forcedTokens.contains("file_url"));
 	const bool needUgoiraData = m_image->extension() == QStringLiteral("zip") && m_profile->getSettings()->value("Save/ConvertUgoira", false).toBool();
 
 	// If we use direct saving or don't want to load tags, we directly save the image
@@ -107,7 +136,6 @@ void ImageDownloader::save()
 	const int localNeedTags = m_filename.needExactTags(m_image->parentSite(), m_profile->getSettings());
 	const int needTags = qMax(globalNeedTags, localNeedTags);
 	const bool filenameNeedTags = needTags == 2 || (needTags == 1 && m_image->hasUnknownTag());
-	const bool blacklistNeedTags = m_blacklist != nullptr && !m_blacklist->isEmpty() && m_image->tags().isEmpty();
 	if (!blacklistNeedTags && !needFileUrl && !needUgoiraData && (!m_loadTags || !m_paths.isEmpty() || !filenameNeedTags)) {
 		loadedSave(Image::LoadTagsResult::Ok);
 		return;
@@ -239,9 +267,7 @@ void ImageDownloader::loadedSave(Image::LoadTagsResult result)
 		if (allExists) {
 			log(QStringLiteral("File already exists: `%1`").arg(m_paths.first()), Logger::Info);
 			if (m_addMd5) {
-				for (const QString &path : qAsConst(m_paths)) {
-					addMd5(m_profile, path);
-				}
+				registerExistingFiles(m_profile, m_image->md5(), m_paths);
 			}
 			emit saved(m_image, makeResult(m_paths, Image::SaveResult::AlreadyExistsDisk));
 			return;
@@ -497,6 +523,7 @@ QList<ImageSaveResult> ImageDownloader::afterTemporarySave(Image::SaveResult sav
 
 	QFile tmp(m_temporaryPath + suffix);
 	bool moved = false;
+	QStringList existingPaths;
 
 	QList<ImageSaveResult> result;
 	for (const QString &file : qAsConst(m_paths)) {
@@ -506,7 +533,7 @@ QList<ImageSaveResult> ImageDownloader::afterTemporarySave(Image::SaveResult sav
 		if (QFile::exists(file) || (!suffix.isEmpty() && QFile::exists(path))) {
 			log(QStringLiteral("File already exists: `%1`").arg(file), Logger::Info);
 			if (suffix.isEmpty() && m_addMd5) {
-				addMd5(m_profile, file);
+				existingPaths.append(file);
 			}
 			result.append({ path, size, Image::SaveResult::AlreadyExistsDisk });
 			continue;
@@ -550,6 +577,10 @@ QList<ImageSaveResult> ImageDownloader::afterTemporarySave(Image::SaveResult sav
 			path = m_image->postSave(path, size, saveResult, m_addMd5, m_startCommands, m_count);
 		}
 		result.append({ path, size, saveResult });
+	}
+
+	if (!existingPaths.isEmpty()) {
+		registerExistingFiles(m_profile, m_image->md5(), existingPaths);
 	}
 
 	if (!moved) {

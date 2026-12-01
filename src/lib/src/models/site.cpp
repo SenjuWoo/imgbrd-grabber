@@ -25,6 +25,7 @@
 #include "tags/tag.h"
 #include "tags/tag-database.h"
 #include "tags/tag-database-factory.h"
+#include "auth/auth.h"
 #include "login/login-factory.h"
 #if defined(USE_WEBENGINE)
 	#include <QWebEngineProfile>
@@ -63,7 +64,13 @@ void Site::loadConfig()
 {
 	// New settings may carry the credentials an API asked for, and the API objects are rebuilt below.
 	m_authRefused.clear();
+	// A login skipped for lack of credentials is tried again once the user may have entered some.
+	if (m_loginSkipped) {
+		m_loginSkipped = false;
+		m_loggedIn = LoginStatus::Unknown;
+	}
 	if (m_settings != nullptr) {
+		m_settings->sync();
 		m_settings->deleteLater();
 	}
 	auto *settingsCustom = new QSettings(m_dir.writePath("settings.ini"), QSettings::IniFormat);
@@ -191,6 +198,8 @@ void Site::loadConfig()
 		if (m_userAgent.contains("%userAgentID%")) {
 			if (!m_settings->contains("userAgentID")) {
 				m_settings->setValue("userAgentID", QUuid::createUuid().toString().mid(1, 36));
+				// Write it while the profile folder certainly exists, not whenever the settings are destroyed.
+				m_settings->sync();
 			}
 			m_userAgent.replace("%userAgentID%", m_settings->value("userAgentID").toString());
 		}
@@ -199,6 +208,9 @@ void Site::loadConfig()
 
 Site::~Site()
 {
+	// Write pending changes now: the deferred deletion would otherwise write settings.ini later,
+	// possibly after its folder is gone, which recreates the folder (tests leaked one per run).
+	m_settings->sync();
 	m_settings->deleteLater();
 	delete m_tagDatabase;
 }
@@ -225,6 +237,16 @@ void Site::login(bool force)
 		return;
 	}
 
+	// Without any credentials the login request can only fail, and it used to be sent at every start.
+	// An explicit login (force, e.g. "Test" in the source settings) still goes through.
+	if (!force && !hasLoginCredentials()) {
+		log(QStringLiteral("[%1] No login credentials, not logging in").arg(m_url), Logger::Debug);
+		m_loggedIn = LoginStatus::LoggedOut;
+		m_loginSkipped = true;
+		emit loggedIn(this, LoginResult::Impossible);
+		return;
+	}
+
 	log(QStringLiteral("[%1] Logging in...").arg(m_url), Logger::Info);
 	m_authRefused.clear();
 
@@ -243,6 +265,31 @@ void Site::login(bool force)
 bool Site::canTestLogin() const
 {
 	return m_auth != nullptr && m_login != nullptr && m_login->isTestable();
+}
+
+/**
+ * Whether the user (or the site defaults) gave any value for the login fields.
+ * An auth type without user fields is assumed to need none, and cookies the user pasted
+ * count too: a cookie-checked login succeeds with them alone.
+ */
+bool Site::hasLoginCredentials() const
+{
+	if (m_auth == nullptr) {
+		return false;
+	}
+	if (!m_cookies.isEmpty()) {
+		return true;
+	}
+	const QList<AuthSettingField> fields = m_auth->settingFields();
+	if (fields.isEmpty()) {
+		return true;
+	}
+	for (const AuthSettingField &field : fields) {
+		if (!m_settings->value("auth/" + field.id, field.def).toString().isEmpty()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**

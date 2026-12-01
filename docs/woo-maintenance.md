@@ -130,6 +130,26 @@ and [SQLite consistent snapshots](https://www.sqlite.org/lang_vacuum.html).
 
 The npm override keeps argparse at 2.0.1 to remove the vulnerable sprintf-js dependency while retaining the legacy CLI aliases used by js-yaml 3 in the lint and coverage tools. Argparse 3 removes those aliases. Check updates with a fresh npm ci, the YAML CLI, and npm run check/build/test before changing the override. Development dependencies are excluded from the portable app.
 
+## 7.22.6 audit
+
+Merged upstream develop `aea828ad` (2026-11-26, 31 commits) and master (4 cherry-picks of the same commits).
+
+- Rate limits: upstream's `m_rateLimitRetryCount` retry (f9ac248c) is redundant with the page-local retry,
+  shared cooldown and budget already here (`NetworkFollow::takeRetry`); it was not taken. The test network
+  manager gained upstream's 503/509 replies, and `RateLimitRetriesWaitInThePage` runs for 429, 503 and 509.
+- Video extensions: upstream's `extensionRotationVideo` setting is used, then `ExtensionRotator::withoutStillImages`.
+- The CLI tests keep `src/lib` as working directory; upstream's `src/cli` makes `setupSource` create
+  `src/cli/tests/resources/` inside the checkout.
+- Empty tag condition, favorite thumbnails and reentrant batch completion were already fixed here with the
+  same logic; the existing code and comments stay, upstream's other hunks merged cleanly.
+- `Site::login()` skips automatic logins when `hasLoginCredentials()` finds no value in any auth setting field
+  and no user cookies; it reports `Impossible`, marks the site logged out and `loadConfig()` makes it try again.
+- `Site::~Site()` and `loadConfig()` sync settings before `deleteLater()`, so a late write no longer recreates a
+  deleted test profile folder in `%TEMP%`.
+- `LibraryStore::restoreFrom()` keeps the three newest `*.before-restore-*.bak` copies.
+- Dependabot: glob 14.0.7 and minimatch 11.0.10 through npm overrides, cross-spawn 7.1.2 via `npm audit fix`.
+  TypeScript stays on upstream's 6.0.3 pin.
+
 ## 7.22.5 audit
 
 Started from the app's logs after 7.22.4: 97 `TypeError` warnings from the rule34.xxx JSON details

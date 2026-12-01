@@ -199,4 +199,31 @@ TEST_CASE("Site")
 
 		delete timer;
 	}
+
+	SECTION("Login without credentials is not attempted")
+	{
+		// A site that can log in but has no credentials used to send a login request at every start, which could only fail.
+		QSettings siteSettings("tests/resources/sites/Danbooru (2.0)/danbooru.donmai.us/defaults.ini", QSettings::IniFormat);
+		siteSettings.remove("auth");
+		siteSettings.setValue("login/type", "session");
+		siteSettings.sync();
+		site->loadConfig();
+		REQUIRE(site->canTestLogin());
+		REQUIRE_FALSE(site->hasLoginCredentials());
+
+		CustomNetworkAccessManager::NextFiles.clear();
+		QSignalSpy spy(site, SIGNAL(loggedIn(Site*, Site::LoginResult)));
+		site->login();
+		REQUIRE(spy.count() == 1);
+		REQUIRE(spy.takeFirst().at(1).value<Site::LoginResult>() == Site::LoginResult::Impossible);
+		REQUIRE_FALSE(site->isLoggedIn(true));
+
+		// Entering credentials and saving (loadConfig) makes the next automatic login a real one.
+		siteSettings.setValue("auth/pseudo", "user");
+		siteSettings.setValue("auth/password", "somepassword");
+		siteSettings.sync();
+		site->loadConfig();
+		REQUIRE(site->hasLoginCredentials());
+		REQUIRE(site->isLoggedIn(true));
+	}
 }

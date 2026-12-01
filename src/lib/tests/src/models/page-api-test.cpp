@@ -33,6 +33,8 @@ TEST_CASE("PageApi")
 	QSettings settings(path, QSettings::IniFormat);
 	settings.setValue("auth/pseudo", "user");
 	settings.setValue("auth/apiKey", "test-api-key");
+	settings.setValue("download/throttle_retry", 0);
+	settings.setValue("download/throttle_max_retries", 2);
 	settings.sync();
 
 	const QScopedPointer<Profile> pProfile(makeProfile());
@@ -79,12 +81,13 @@ TEST_CASE("PageApi")
 
 	SECTION("RateLimitRetriesWaitInThePage")
 	{
-		// A 429 retries from the page itself (not behind the site's shared 60 s Retry queue) and gives up after the retry limit.
+		// A 429/503/509 retries from the page itself (not behind the site's shared 60 s Retry queue) and gives up after the retry limit.
+		const QString statusCode = GENERATE(QString("429"), QString("503"), QString("509"));
 		Site *site = sites.first();
 		site->setSetting("download/throttle_retry", 0, 60);
 		CustomNetworkAccessManager::NextFiles.clear();
 		for (int i = 0; i < 3; ++i) {
-			CustomNetworkAccessManager::NextFiles.enqueue("429");
+			CustomNetworkAccessManager::NextFiles.enqueue(statusCode);
 		}
 
 		QStringList tags = QStringList() << "test";

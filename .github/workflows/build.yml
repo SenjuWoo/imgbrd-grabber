@@ -78,7 +78,7 @@ jobs:
           cd ..
           mkdir uncrustify_build
           cd uncrustify_build
-          cmake ../uncrustify_git
+          cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ../uncrustify_git
           cmake --build .
           mkdir $GITHUB_WORKSPACE/bin
           cp uncrustify $GITHUB_WORKSPACE/bin
@@ -321,7 +321,7 @@ jobs:
   macos:
     name: macOS
     if: github.repository == 'Bionus/imgbrd-grabber'
-    runs-on: macos-14
+    runs-on: macos-15
     needs: version
 
     env:
@@ -668,6 +668,12 @@ jobs:
         sudo apt update
         sudo apt install libpulse-dev
 
+    # CMake 4.5 fails the compiler ABI try_compile with Qt's Android toolchain
+    - name: Setup CMake
+      uses: jwlawson/actions-setup-cmake@v2.2
+      with:
+        cmake-version: '4.4.x'
+
     - name: Setup Java
       uses: actions/setup-java@v6
       with:
@@ -736,6 +742,8 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE:FILEPATH="${{ env.QT_ROOT_DIR }}/lib/cmake/Qt6/qt.toolchain.cmake" \
           -DNIGHTLY=$GRABBER_IS_NIGHTLY -DCOMMIT="$GITHUB_SHA" -DVERSION="$GRABBER_VERSION" \
           -DCMAKE_BUILD_TYPE:STRING=Release \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+          -DQT_ANDROID_MULTI_ABI_FORWARD_VARS=CMAKE_POLICY_VERSION_MINIMUM \
           -DCMAKE_GENERATOR:STRING=Ninja \
           -DCMAKE_C_COMPILER_LAUNCHER=ccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
