@@ -161,7 +161,7 @@ npm test -- --runInBand
 - **Videos never fall back to stills.** The new video extension list still drops `jpg`/`png`/`gif` if a profile lists them, so a failed video download cannot save its thumbnail instead.
 - **No pointless logins at start.** A source that can log in but has no user name, password, key or cookies no longer sends a login request at every start just to fail. *Test* in the source settings still tries, and saving credentials makes the next start log in.
 - **Library restores tidy up.** Each restore keeps a copy of the Library it replaced; only the three newest copies are kept now.
-- **Security.** Site-script development dependencies updated (glob 14.0.7, minimatch 11.0.10, cross-spawn 7.1.2, ts-jest 29.4.15); `npm audit` reports nothing. Windows builds ship OpenSSL 3.5.10 LTS (3.5.9 is no longer offered by its installer host).
+- **Security.** Site-script development dependencies updated (glob 14.0.7, minimatch 11.0.10, cross-spawn 7.1.2, ts-jest 29.4.15); `npm audit` reports nothing. Windows builds ship OpenSSL 3.5.10 LTS (3.5.9 is no longer offered by its installer host), and the bundled ONNX Runtime 1.30.0 now comes from Microsoft's NuGet package because its GitHub download disappeared; the DLLs are byte-identical.
 
 ## Changes in 7.22.5
 

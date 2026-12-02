@@ -149,6 +149,10 @@ Merged upstream develop `aea828ad` (2026-11-26, 31 commits) and master (4 cherry
 - `LibraryStore::restoreFrom()` keeps the three newest `*.before-restore-*.bak` copies.
 - Dependabot: glob 14.0.7 and minimatch 11.0.10 through npm overrides, cross-spawn 7.1.2 via `npm audit fix`.
   TypeScript stays on upstream's 6.0.3 pin.
+- CI: slproweb removed the OpenSSL 3.5.9 installer (404); Windows uses 3.5.10 (SHA-256 from slproweb's
+  published hashes, checked locally). github.com/microsoft/onnxruntime returns 404, so
+  `scripts/install-ai-runtime.ps1` takes ONNX Runtime 1.30.0 from the `Microsoft.ML.OnnxRuntime` NuGet
+  package; it pins the package and both DLL hashes, which equal the hashes recorded from the old release ZIP.
 
 ## 7.22.5 audit
 
