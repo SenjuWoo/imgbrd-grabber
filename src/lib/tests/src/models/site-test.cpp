@@ -227,3 +227,20 @@ TEST_CASE("Site")
 		REQUIRE(site->isLoggedIn(true));
 	}
 }
+
+TEST_CASE("Site login without credentials only skips field logins")
+{
+	// OAuth logins work from tokens an earlier login stored, which are not setting fields, so
+	// an empty form must not mark such a source logged out.
+	setupSource("Pixiv");
+	setupSite("Pixiv", "www.pixiv.net");
+	const QScopedPointer<Profile> profile(makeProfile());
+	Site *site = profile->getSites().value("www.pixiv.net");
+	REQUIRE(site != nullptr);
+	QSettings siteSettings("tests/resources/sites/Pixiv/www.pixiv.net/defaults.ini", QSettings::IniFormat);
+	siteSettings.remove("auth");
+	siteSettings.setValue("login/type", "oauth2");
+	siteSettings.sync();
+	site->loadConfig();
+	REQUIRE(site->hasLoginCredentials());
+}

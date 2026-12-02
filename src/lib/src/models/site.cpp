@@ -26,6 +26,8 @@
 #include "tags/tag-database.h"
 #include "tags/tag-database-factory.h"
 #include "auth/auth.h"
+#include "auth/field-auth.h"
+#include "auth/http-basic-auth.h"
 #include "login/login-factory.h"
 #if defined(USE_WEBENGINE)
 	#include <QWebEngineProfile>
@@ -269,13 +271,18 @@ bool Site::canTestLogin() const
 
 /**
  * Whether the user (or the site defaults) gave any value for the login fields.
- * An auth type without user fields is assumed to need none, and cookies the user pasted
- * count too: a cookie-checked login succeeds with them alone.
+ * Only field logins (url, get, post, HTTP basic) are judged: OAuth logins also work from tokens
+ * stored by an earlier login, which are not setting fields. An auth type without user fields is
+ * assumed to need none, and cookies the user pasted count too: a cookie-checked login succeeds
+ * with them alone.
  */
 bool Site::hasLoginCredentials() const
 {
 	if (m_auth == nullptr) {
 		return false;
+	}
+	if (dynamic_cast<FieldAuth*>(m_auth) == nullptr && dynamic_cast<HttpBasicAuth*>(m_auth) == nullptr) {
+		return true;
 	}
 	if (!m_cookies.isEmpty()) {
 		return true;
