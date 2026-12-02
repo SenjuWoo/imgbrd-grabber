@@ -34,7 +34,6 @@ TEST_CASE("PageApi")
 	settings.setValue("auth/pseudo", "user");
 	settings.setValue("auth/apiKey", "test-api-key");
 	settings.setValue("download/throttle_retry", 0);
-	settings.setValue("download/throttle_max_retries", 2);
 	settings.sync();
 
 	const QScopedPointer<Profile> pProfile(makeProfile());
