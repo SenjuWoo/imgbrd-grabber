@@ -143,7 +143,7 @@ Merged upstream develop `aea828ad` (2026-11-26, 31 commits) and master (4 cherry
 - Empty tag condition, favorite thumbnails and reentrant batch completion were already fixed here with the
   same logic; the existing code and comments stay, upstream's other hunks merged cleanly.
 - `Site::login()` skips automatic logins when `hasLoginCredentials()` finds no value in any auth setting field
-  and no user cookies; it reports `Impossible`, marks the site logged out and `loadConfig()` makes it try again.
+  and no user cookies (field and HTTP basic logins only; OAuth can log in from stored tokens); it reports `Impossible`, marks the site logged out and `loadConfig()` makes it try again.
 - `Site::~Site()` and `loadConfig()` sync settings before `deleteLater()`, so a late write no longer recreates a
   deleted test profile folder in `%TEMP%`.
 - `LibraryStore::restoreFrom()` keeps the three newest `*.before-restore-*.bak` copies.
