@@ -136,7 +136,7 @@ The Library stores its catalog and bounded previews locally. Fresh profiles have
 
 ## Build and verify
 
-Use Qt 6, CMake, Ninja, Node.js, OpenSSL, and a C++17 compiler. Windows builds use MSVC. CI pins Qt **6.11.3**, Windows OpenSSL **3.5.9 LTS**, and the repository's exact source submodule revisions. The HTML parser is Lexbor **3.0.0**.
+Use Qt 6, CMake, Ninja, Node.js, OpenSSL, and a C++17 compiler. Windows builds use MSVC. CI pins Qt **6.11.3**, Windows OpenSSL **3.5.10 LTS**, and the repository's exact source submodule revisions. The HTML parser is Lexbor **3.0.0**.
 
 ```powershell
 # Windows: discover SDKs from QT_ROOT_DIR / OPENSSL_ROOT_DIR or the CMake cache.
@@ -161,7 +161,7 @@ npm test -- --runInBand
 - **Videos never fall back to stills.** The new video extension list still drops `jpg`/`png`/`gif` if a profile lists them, so a failed video download cannot save its thumbnail instead.
 - **No pointless logins at start.** A source that can log in but has no user name, password, key or cookies no longer sends a login request at every start just to fail. *Test* in the source settings still tries, and saving credentials makes the next start log in.
 - **Library restores tidy up.** Each restore keeps a copy of the Library it replaced; only the three newest copies are kept now.
-- **Security.** Site-script development dependencies updated (glob 14.0.7, minimatch 11.0.10, cross-spawn 7.1.2, ts-jest 29.4.15); `npm audit` reports nothing.
+- **Security.** Site-script development dependencies updated (glob 14.0.7, minimatch 11.0.10, cross-spawn 7.1.2, ts-jest 29.4.15); `npm audit` reports nothing. Windows builds ship OpenSSL 3.5.10 LTS (3.5.9 is no longer offered by its installer host).
 
 ## Changes in 7.22.5
 
