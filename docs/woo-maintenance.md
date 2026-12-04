@@ -163,7 +163,7 @@ Every other source had answered within 0.1 to 3.6 s. In the longest session the 
   "Each restore writes web service icons into its own profile".
 - AI stories (`src/gui/src/ai`, `story-store`): settings are checked before the model lookup waits and in every
   `send()`; `StoryStore` re-reads its file before each write; `StoryModels` aborts its reply when destroyed;
-  a 404 on the saved automatic model clears that choice; provider text is plain text. Tests in
+  the provider rejecting the saved automatic model clears that choice; provider text is plain text. Tests in
   `ai-story-test.cpp` and `story-store-test.cpp`.
 - Qt 6.12.1 LTS builds and passes the whole local gate (5/5), but aqtinstall at the CI pin (`8c3695d`) cannot
   resolve `qtwebengine` for 6.12.1, which the released (nightly) Windows build needs. CI stays on 6.11.3.

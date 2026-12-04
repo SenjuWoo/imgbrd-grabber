@@ -747,8 +747,14 @@ void DiscoveryFeed::fetchMore()
 		answering.insert(it.value().section('|', 0, 0));
 	}
 	QStringList ready;
+	QStringList limited;
 	for (const QString &source : std::as_const(sources)) {
-		if (!answering.contains(source) && sites.value(source)->rateLimitRemaining() <= 0) {
+		if (answering.contains(source)) {
+			continue;
+		}
+		if (sites.value(source)->rateLimitRemaining() > 0) {
+			limited.append(sites.value(source)->name());
+		} else {
 			ready.append(source);
 		}
 	}
@@ -842,6 +848,9 @@ void DiscoveryFeed::fetchMore()
 		// Nothing could be asked. Sources resting after a failure are not "the end of these topics".
 		if (!resting.isEmpty()) {
 			emit statusChanged(tr("%1 did not respond. Discover asks again in a few minutes; Refresh asks now.").arg(resting.join(", ")));
+		} else if (!ready.isEmpty() && !limited.isEmpty()) {
+			// The sources asked have nothing left, but others were only skipped for their rate limit.
+			emit statusChanged(tr("%1 is limiting requests for a moment. Scroll again shortly for more.").arg(limited.join(", ")));
 		} else {
 			emit statusChanged(tr("You've reached the end of these topics (%n picture(s) already seen).", "", seenCount()) + ' ' + repeatHint());
 		}
@@ -860,7 +869,8 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 		return;
 	}
 	const QString signature = m_pages.take(page);
-	m_detached.remove(page);
+	// An answer the running round had already let go of says nothing about that round's own requests.
+	bool counts = !m_detached.remove(page);
 	const QString website = signature.section('|', 0, 0);
 	const QStringList queryTags = signature.section('|', 1).split(' ', Qt::SkipEmptyParts);
 	disconnect(page, nullptr, this, nullptr);
@@ -942,8 +952,9 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 		// An answer no round was waiting for any more: its pictures get a short round of their own.
 		log(QStringLiteral("Discover: late answer from %1, %2 picture(s) to check").arg(website).arg(found.size()), Logger::Info);
 		beginRound();
+		counts = true;
 	}
-	++m_roundFinished;
+	m_roundFinished += counts ? 1 : 0;
 	if (!found.isEmpty() && m_busy) {
 		const int group = m_nextGroup++;
 		for (auto &candidate : found) {
