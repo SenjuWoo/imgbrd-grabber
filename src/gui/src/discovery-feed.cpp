@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include "models/image.h"
 #include "models/library-image-encoder.h"
 #include "models/library-recommendations.h"
@@ -78,11 +79,14 @@ QString DiscoveryFeed::statePath(const QString &profileDirectory)
 }
 
 DiscoveryFeed::DiscoveryFeed(Profile *profile, LibraryRecommendations *recommendations, QObject *parent)
-	: QObject(parent), m_profile(profile), m_recommendations(recommendations), m_timeout(new QTimer(this))
+	: QObject(parent), m_profile(profile), m_recommendations(recommendations), m_timeout(new QTimer(this)), m_pulse(new QTimer(this))
 {
 	m_seed = QRandomGenerator::global()->generate();
 	m_timeout->setSingleShot(true);
-	connect(m_timeout, &QTimer::timeout, this, [this]() { finishBatch(); });
+	connect(m_timeout, &QTimer::timeout, this, [this]() { finishBatch(End::TimedOut); });
+	// A rate limit or a slow answer raises no event of its own, so a running round looks again a few times a second.
+	m_pulse->setInterval(250);
+	connect(m_pulse, &QTimer::timeout, this, &DiscoveryFeed::finishIfIdle);
 	connect(profile->library(), &LibraryStore::imageChanged, this, &DiscoveryFeed::ratingChanged);
 	connect(recommendations, &LibraryRecommendations::changed, this, [this]() { m_tasteDirty = true; });
 	loadState();
@@ -239,7 +243,7 @@ void DiscoveryFeed::appendSeenForever(const QStringList &keys) const
 bool DiscoveryFeed::forgetSeenForever(const QStringList &keys)
 {
 	QStringList present;
-	for (const QString &key : qAsConst(keys)) {
+	for (const QString &key : std::as_const(keys)) {
 		if (m_seenForever.contains(key)) {
 			present.append(key);
 		}
@@ -263,7 +267,7 @@ bool DiscoveryFeed::forgetSeenForever(const QStringList &keys)
 		emit statusChanged(tr("Could not update the seen history: the picture stays hidden after a restart."));
 		return false;
 	}
-	for (const QString &key : qAsConst(present)) {
+	for (const QString &key : std::as_const(present)) {
 		m_seenForever.remove(key);
 	}
 	return true;
@@ -587,8 +591,11 @@ void DiscoveryFeed::setBusy(bool busy)
 void DiscoveryFeed::cancel()
 {
 	m_timeout->stop();
+	m_pulse->stop();
 	const auto pages = m_pages.keys();
 	m_pages.clear();
+	m_detached.clear();
+	m_batchPages.clear();
 	for (auto *page : pages) {
 		disconnect(page, nullptr, this, nullptr);
 		page->abort();
@@ -613,7 +620,56 @@ void DiscoveryFeed::setPaused(bool paused)
 {
 	m_paused = paused;
 	if (paused && m_busy) {
-		finishBatch(true); // Shows what is ready and aborts the rest, so searches do not queue behind Discover.
+		finishBatch(End::Interrupted); // Shows what is ready and aborts the rest, so searches do not queue behind Discover.
+	} else if (paused) {
+		// Requests an earlier round let go of would spend the sources' rate limits behind the user's searches too.
+		for (auto *page : m_pages.keys()) {
+			dropPage(page, false);
+		}
+	}
+}
+
+void DiscoveryFeed::beginRound()
+{
+	m_failedSources.clear();
+	m_batchEmitted = 0;
+	m_batchVisual = 0;
+	m_roundFinished = 0;
+	m_roundClock.start();
+	setBusy(true);
+	emit statusChanged(tr("Finding pictures you'll like…"));
+	m_timeout->start(m_timing.round);
+	m_pulse->start();
+}
+
+void DiscoveryFeed::restSource(const QString &website, const QString &name)
+{
+	if (!m_failedSources.contains(name)) {
+		m_failedSources.append(name);
+	}
+	// Leave a source that just failed alone for a while: retrying it every batch burns its rate
+	// limit and leaves searches nothing to work with.
+	m_backoff.insert(website, QDateTime::currentSecsSinceEpoch() + SourceBackoff);
+}
+
+void DiscoveryFeed::dropPage(Page *page, bool rest)
+{
+	if (!m_pages.contains(page)) {
+		return;
+	}
+	const QString signature = m_pages.take(page);
+	m_detached.remove(page);
+	disconnect(page, nullptr, this, nullptr);
+	if (rest) {
+		restSource(signature.section('|', 0, 0), page->site()->name());
+	}
+	page->abort();
+	page->abortTags();
+	page->deleteLater();
+	// The page was asked for but never shown: it is asked again instead of being skipped.
+	if (m_batchPages.contains(signature)) {
+		m_nextPage.insert(signature, m_batchPages.value(signature));
+		m_exhausted.remove(signature);
 	}
 }
 
@@ -645,7 +701,7 @@ void DiscoveryFeed::fetchMore()
 	// (not looked through) keep their place in the repeat window instead of disappearing for good.
 	if (!m_pendingSeen.isEmpty()) {
 		const qint64 now = QDateTime::currentSecsSinceEpoch();
-		for (const auto &pending : qAsConst(m_pendingSeen)) {
+		for (const auto &pending : std::as_const(m_pendingSeen)) {
 			m_seen.insert(pending.first, now);
 			if (!pending.second.isEmpty()) {
 				m_seen.insert(Md5Prefix + pending.second, now);
@@ -684,6 +740,27 @@ void DiscoveryFeed::fetchMore()
 		emit statusChanged(tr("%1 did not respond. Discover asks again in a few minutes; Refresh asks now.").arg(resting.join(", ")));
 		return;
 	}
+	// A source that still owes an answer gets no second request on top, and one inside a rate-limit wait
+	// would only queue this round behind that wait: the round is asked of the sources that can answer now.
+	QSet<QString> answering;
+	for (auto it = m_pages.constBegin(); it != m_pages.constEnd(); ++it) {
+		answering.insert(it.value().section('|', 0, 0));
+	}
+	QStringList ready;
+	for (const QString &source : std::as_const(sources)) {
+		if (!answering.contains(source) && sites.value(source)->rateLimitRemaining() <= 0) {
+			ready.append(source);
+		}
+	}
+	if (ready.isEmpty() && !m_pages.isEmpty()) {
+		// Nothing else to ask: this round waits for the answers that are still on their way.
+		m_detached.clear();
+		beginRound();
+		return;
+	}
+	if (!ready.isEmpty()) {
+		sources = ready; // Otherwise every source is in a rate-limit wait; its requests wait that out themselves.
+	}
 
 	const quint32 batchSeed = m_seed + quint32(m_batch) * 7919u;
 	QRandomGenerator rng(batchSeed);
@@ -711,13 +788,6 @@ void DiscoveryFeed::fetchMore()
 	}
 	const int samples = m_taste.isEmpty() || sampleSources.isEmpty() ? 0 : (!unsampled.isEmpty() ? std::min<int>(2, int(unsampled.size())) : (m_batch % 3 == 2 ? 1 : 0));
 	++m_batch;
-	m_failedSources.clear();
-	m_batchPages.clear();
-	m_candidates.clear();
-	m_groups.clear();
-	m_previewQueue.clear();
-	m_batchEmitted = 0;
-	m_batchVisual = 0;
 	QList<DiscoveryQuery> queries;
 	// Sources with the most ratings and the fewest samples first.
 	std::sort(sampleSources.begin(), sampleSources.end(), [this](const QString &left, const QString &right) {
@@ -729,13 +799,14 @@ void DiscoveryFeed::fetchMore()
 	}
 	queries.append(m_taste.queries(sources, wanted + 4, batchSeed, m_feedback));
 	QHash<QString, int> perSource;
+	QList<Page*> asked;
 	for (const auto &query : queries) {
-		if (m_pages.size() >= wanted + samples) {
+		if (asked.size() >= wanted + samples) {
 			break;
 		}
 		const QString signature = query.website + '|' + query.tags.join(' ');
 		Site *site = sites.value(query.website);
-		if (site == nullptr || m_exhausted.contains(signature) || m_backoff.value(query.website, 0) > backoffNow || perSource.value(query.website) >= MaxPagesPerSource) {
+		if (site == nullptr || !sources.contains(query.website) || m_exhausted.contains(signature) || m_backoff.value(query.website, 0) > backoffNow || perSource.value(query.website) >= MaxPagesPerSource) {
 			continue;
 		}
 		perSource[query.website] += 1;
@@ -748,11 +819,26 @@ void DiscoveryFeed::fetchMore()
 		log(QStringLiteral("Discover: %1 on %2 (page %3)").arg(query.tags.isEmpty() ? QStringLiteral("newest posts") : query.tags.join(' '), query.website).arg(page), Logger::Info);
 		auto *request = new Page(m_profile, site, sites.values(), query.tags, page, sample ? SampleLimit : PageLimit, {}, false, this);
 		m_pages.insert(request, signature);
+		asked.append(request);
 		connect(request, &Page::finishedLoading, this, [this](Page *result) { pageFinished(result, true); });
 		connect(request, &Page::failedLoading, this, [this](Page *result) { pageFinished(result, false); });
 		connect(request, &Page::httpsRedirect, this, [this](Page *result) { pageFinished(result, false); });
+		// The last resort for a request nothing waits for any more: it cannot stay out forever.
+		QTimer::singleShot(m_timing.page, request, [this, request]() {
+			if (m_pages.contains(request)) {
+				log(QStringLiteral("Discover: %1 did not answer in %2 s, resting it").arg(request->site()->url()).arg(m_timing.page / 1000), Logger::Warning);
+				dropPage(request, true);
+				finishIfIdle();
+			}
+		});
 	}
-	if (m_pages.isEmpty()) {
+	if (asked.isEmpty() && !m_pages.isEmpty()) {
+		// These sources have nothing left to ask, but earlier requests are still on their way: wait for those.
+		m_detached.clear();
+		beginRound();
+		return;
+	}
+	if (asked.isEmpty()) {
 		// Nothing could be asked. Sources resting after a failure are not "the end of these topics".
 		if (!resting.isEmpty()) {
 			emit statusChanged(tr("%1 did not respond. Discover asks again in a few minutes; Refresh asks now.").arg(resting.join(", ")));
@@ -761,11 +847,9 @@ void DiscoveryFeed::fetchMore()
 		}
 		return;
 	}
-	setBusy(true);
-	emit statusChanged(tr("Finding pictures you'll like…"));
-	m_timeout->start(25000);
+	beginRound();
 	// Requests can fail synchronously from cache; register the whole batch before loading.
-	for (auto *page : m_pages.keys()) {
+	for (auto *page : std::as_const(asked)) {
 		page->load();
 	}
 }
@@ -776,18 +860,13 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 		return;
 	}
 	const QString signature = m_pages.take(page);
+	m_detached.remove(page);
 	const QString website = signature.section('|', 0, 0);
 	const QStringList queryTags = signature.section('|', 1).split(' ', Qt::SkipEmptyParts);
 	disconnect(page, nullptr, this, nullptr);
 	QList<Candidate> found;
 	if (!success) {
-		const QString name = page->site()->name();
-		if (!m_failedSources.contains(name)) {
-			m_failedSources.append(name);
-		}
-		// Leave a source that just failed alone for a while: retrying it every batch burns its rate
-		// limit and leaves searches nothing to work with.
-		m_backoff.insert(website, QDateTime::currentSecsSinceEpoch() + SourceBackoff);
+		restSource(website, page->site()->name());
 		if (queryTags.isEmpty()) {
 			m_unsampleable.insert(website); // Do not spend every batch on a source that refuses anonymous listings.
 		}
@@ -859,7 +938,13 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 	} else if (queryTags.isEmpty()) {
 		found = found.mid(0, PageLimit);
 	}
-	if (!found.isEmpty()) {
+	if (!m_busy && !found.isEmpty() && !m_paused) {
+		// An answer no round was waiting for any more: its pictures get a short round of their own.
+		log(QStringLiteral("Discover: late answer from %1, %2 picture(s) to check").arg(website).arg(found.size()), Logger::Info);
+		beginRound();
+	}
+	++m_roundFinished;
+	if (!found.isEmpty() && m_busy) {
 		const int group = m_nextGroup++;
 		for (auto &candidate : found) {
 			candidate.group = group;
@@ -1054,7 +1139,24 @@ void DiscoveryFeed::emitGroup(int group, bool force)
 
 void DiscoveryFeed::finishIfIdle()
 {
-	if (m_busy && m_pages.isEmpty() && m_groups.isEmpty()) {
+	if (!m_busy || !m_groups.isEmpty()) {
+		return;
+	}
+	// One slow source must not hold the whole feed (it used to: every tenth batch waited 5 to 25 s for a
+	// throttled or rate-limited source while the others had answered within a second or two). Once something
+	// arrived and was shown, requests that are in a rate-limit wait or have been out too long are let go:
+	// they keep loading, show their pictures when they answer, and their source is skipped until then.
+	if (m_roundFinished > 0) {
+		const bool settled = m_roundClock.elapsed() >= m_timing.settle;
+		for (auto it = m_pages.constBegin(); it != m_pages.constEnd(); ++it) {
+			Page *page = it.key();
+			if (!m_detached.contains(page) && (settled || page->site()->rateLimitRemaining() > 0)) {
+				m_detached.insert(page);
+				log(QStringLiteral("Discover: not waiting for %1 (%2); its pictures follow when it answers").arg(page->site()->url(), settled ? QStringLiteral("slow") : QStringLiteral("rate limited")), Logger::Info);
+			}
+		}
+	}
+	if (m_pages.size() == m_detached.size()) {
 		finishBatch();
 	}
 }
@@ -1071,16 +1173,15 @@ bool DiscoveryFeed::hasAnswerableSource() const
 	return false;
 }
 
-void DiscoveryFeed::finishBatch(bool interrupted)
+void DiscoveryFeed::finishBatch(End end)
 {
+	const bool interrupted = end == End::Interrupted;
 	m_timeout->stop();
+	m_pulse->stop();
 	if (interrupted) {
 		// Leaving Discover mid-batch (every start does: the saved tab opens two seconds in) must not use up
 		// the pages that were asked for but never shown. They are asked again when Discover is back.
 		QSet<QString> unfinished;
-		for (auto it = m_pages.constBegin(); it != m_pages.constEnd(); ++it) {
-			unfinished.insert(it.value());
-		}
 		for (const auto &candidate : std::as_const(m_candidates)) {
 			if (!candidate.done && !candidate.dropped) {
 				unfinished.insert(candidate.signature);
@@ -1093,12 +1194,13 @@ void DiscoveryFeed::finishBatch(bool interrupted)
 			}
 		}
 	}
-	const auto pages = m_pages.keys();
-	m_pages.clear();
-	for (auto *page : pages) {
-		disconnect(page, nullptr, this, nullptr);
-		page->abort();
-		page->deleteLater();
+	// Done: only requests the round let go of are left, and they keep loading. Timed out: the requests still
+	// waited for never answered, so their sources rest (asking them again at once made every batch wait the
+	// full timeout) and their pages are asked again later. Interrupted: everything stops.
+	for (auto *page : m_pages.keys()) {
+		if (interrupted || (end == End::TimedOut && !m_detached.contains(page))) {
+			dropPage(page, end == End::TimedOut);
+		}
 	}
 	for (const auto &loader : m_loaders) {
 		if (loader) {

@@ -2,6 +2,7 @@
 #define DISCOVERY_FEED_H
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -100,6 +101,14 @@ class DiscoveryFeed : public QObject
 		QString repeatHint() const;
 		/** Forgets every picture Discover has shown, so the feed starts fresh. */
 		void resetSeen();
+		/** How long the feed waits, in milliseconds. Only tests change it. */
+		struct Timing
+		{
+			int settle = 2500; // A round with results stops waiting for requests that have been out this long.
+			int round = 25000; // A round that got nothing at all gives up on its requests.
+			int page = 45000; // No request may stay out longer, waited for or not.
+		};
+		void setTiming(const Timing &timing) { m_timing = timing; }
 
 	signals:
 		void itemsReady(const QList<DiscoveryItem> &items);
@@ -141,8 +150,17 @@ class DiscoveryFeed : public QObject
 		void encoded(const QString &key, const QVector<float> &vector);
 		void candidateDone(const QString &key);
 		void ratingChanged();
-		/** Ends the batch. `interrupted` (Discover left the screen) gives back the pages it could not show. */
-		void finishBatch(bool interrupted = false);
+		enum class End
+		{
+			Done, // Nothing is waited for any more; requests the round let go of keep loading.
+			TimedOut, // The requests still waited for are dropped and their sources rest.
+			Interrupted, // Discover left the screen: every request stops and is asked again later.
+		};
+		void finishBatch(End end = End::Done);
+		void beginRound();
+		/** Stops a request. Its page number is asked again later; `rest` also leaves the source alone for a while. */
+		void dropPage(Page *page, bool rest);
+		void restSource(const QString &website, const QString &name);
 		bool hasAnswerableSource() const;
 		void setBusy(bool busy);
 		double visualScore(const QVector<float> &vector) const;
@@ -160,10 +178,18 @@ class DiscoveryFeed : public QObject
 		bool m_busy = false;
 		QTimer *m_timeout;
 
+		// Every request still out, with the search (source|tags) it belongs to.
 		QHash<Page *, QString> m_pages;
+		// Requests the feed no longer waits for (slow, throttled or rate-limited source). They keep loading and
+		// show their pictures when they answer; until then their source is not asked again.
+		QSet<Page *> m_detached;
+		int m_roundFinished = 0;
+		QElapsedTimer m_roundClock;
+		QTimer *m_pulse;
+		Timing m_timing;
 		QHash<QString, QString> m_queryReasons;
 		QHash<QString, int> m_nextPage;
-		// Page asked for by each request of the running batch, to ask again when the batch is interrupted.
+		// Page last asked for by each search, to ask it again when its request is stopped before it could show anything.
 		QHash<QString, int> m_batchPages;
 		QSet<QString> m_exhausted;
 		QStringList m_failedSources;
