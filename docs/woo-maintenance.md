@@ -130,6 +130,49 @@ and [SQLite consistent snapshots](https://www.sqlite.org/lang_vacuum.html).
 
 The npm override keeps argparse at 2.0.1 to remove the vulnerable sprintf-js dependency while retaining the legacy CLI aliases used by js-yaml 3 in the lint and coverage tools. Argparse 3 removes those aliases. Check updates with a fresh npm ci, the YAML CLI, and npm run check/build/test before changing the override. Development dependencies are excluded from the portable app.
 
+## 7.22.7 audit
+
+Started from the app's logs: of 551 Discover batches in 21 sessions, 54 took more than 5 s (up to the 25 s
+timeout), and in every one the last answer came from a single source that spaces its requests (about 3 s
+each, two per batch, three API fallbacks on the first batch) or answers 429 and retries after 5 and 15 s.
+Every other source had answered within 0.1 to 3.6 s. In the longest session the first 61 batches averaged
+2.2 s and the last 36 averaged 6.9 s.
+
+- `DiscoveryFeed` kept its round model (busy, restart, pause), but `finishIfIdle()` lets go of requests once
+  another page of the round has finished and no preview group is pending: at once when the request's site is
+  in a rate-limit wait (`Site::rateLimitRemaining()`), otherwise after `Timing::settle` (2.5 s). Such requests
+  stay in `m_pages` and are listed in `m_detached`; `fetchMore()` skips their source and any source in a
+  rate-limit wait, and waits for them only when nothing else can be asked. An answer that arrives while the
+  feed is idle starts a short round of its own. A 250 ms pulse timer re-checks a running round, because a rate
+  limit raises no event in the feed.
+- `finishBatch(End::TimedOut)` and the 45 s per-request deadline call `dropPage(page, true)`: the page number
+  goes back to `m_nextPage` and the source rests (`restSource`). Leaving Discover (`End::Interrupted`, or a
+  pause while idle) stops detached requests too.
+- Tests that fail on the old code: "Discover does not wait for a rate-limited source" (3475 ms before,
+  136 ms after) and "A source that never answers a Discover round rests instead of stalling every round".
+  `gui-tests "[discoverbench]"` (hidden) prints the grid's cost: appending 20 tiles to 5000 takes 0.7 ms and a
+  repaint 3 ms, so the grid was not the cause and is unchanged.
+- The last leaked `%TEMP%\gui-tests-*\settings.ini`: a viewer closed by a test deleted itself after the
+  test's profile and saved its video volume into the removed folder. The test now delivers the deferred delete
+  while the profile exists.
+- Restore (`backup.cpp`): `RestoreJournal` copies each file a restore is about to replace into a temp folder
+  (or notes that it did not exist) and a scope guard puts them all back on any failure, the Library restore
+  included. `backupDirs` is no longer `static` (it captured the first profile's path for the whole process).
+  `LibraryStore::restoreFrom()` logs a failed DETACH after the commit instead of reporting the committed
+  restore as failed. Tests: `backup-test.cpp` "A failure part way puts back the files already restored",
+  "Each restore writes web service icons into its own profile".
+- AI stories (`src/gui/src/ai`, `story-store`): settings are checked before the model lookup waits and in every
+  `send()`; `StoryStore` re-reads its file before each write; `StoryModels` aborts its reply when destroyed;
+  a 404 on the saved automatic model clears that choice; provider text is plain text. Tests in
+  `ai-story-test.cpp` and `story-store-test.cpp`.
+- Qt 6.12.1 LTS builds and passes the whole local gate (5/5), but aqtinstall at the CI pin (`8c3695d`) cannot
+  resolve `qtwebengine` for 6.12.1, which the released (nightly) Windows build needs. CI stays on 6.11.3.
+  6.11.3 is affected by CVE-2026-118968 (Qt Multimedia WAV decoding, denial of service; fixed in 6.12.1).
+  Next: find the aqtinstall revision or archive name that serves WebEngine for 6.12, then move the pin.
+- Left as they are, with the reason: `saveLocalImage` scans the table with `LIKE` per imported file (needs a
+  schema change); ZIP extraction has no total-size cap (entry sizes and CRCs are checked); story replies are
+  read without a size cap; the story picture is decoded on the GUI thread.
+
 ## 7.22.6 audit
 
 Merged upstream develop `aea828ad` (2026-11-26, 31 commits) and master (4 cherry-picks of the same commits).

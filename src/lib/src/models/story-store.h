@@ -31,6 +31,7 @@ class StoryStore
 
 	private:
 		void load() const;
+		void reload();
 		void save() const;
 		bool keepUnreadable() const;
 

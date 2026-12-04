@@ -173,7 +173,11 @@ bool PictureStory::setApiKey(Profile *profile, const QString &key)
 {
 	const QString path = QDir(profile->getPath()).filePath(KeyFile);
 	if (key.trimmed().isEmpty()) {
-		QFile::remove(path);
+		// A key file that stays behind keeps being sent: clearing it only counts when it is really gone.
+		if (QFile::exists(path) && !QFile::remove(path)) {
+			log(QStringLiteral("Story: could not remove the API key file `%1`").arg(path), Logger::Warning);
+			return false;
+		}
 		return true;
 	}
 	const QByteArray bytes = key.trimmed().toUtf8();
@@ -578,6 +582,7 @@ void PictureStory::generate(const QSharedPointer<Image> &image, const QString &l
 	m_error = Error::None;
 	m_usedPicture = false;
 	m_visionFallback = false;
+	m_visionModel.clear();
 	m_scene.clear();
 	m_sceneStage = false;
 	m_allowTagsOnly = allowTagsOnly;
@@ -651,6 +656,7 @@ void PictureStory::resolveAutoModel(bool needVision)
 			return;
 		}
 		m_catalog = nullptr;
+		log(QStringLiteral("Story: the model list could not be read: %1").arg(error), Logger::Warning);
 		fail(Error::Provider, tr("Could not look up a free model: %1").arg(error));
 	});
 	m_catalog->fetch();
@@ -672,6 +678,13 @@ void PictureStory::startRequest()
 
 void PictureStory::send(bool withPicture)
 {
+	// Settings can change while a run is in flight (the dialog saves them from "Find vision models"), so every
+	// pass checks them again: a later pass must never send the key where the first check would have refused it.
+	const QString problem = settingsProblem(m_profile);
+	if (!problem.isEmpty()) {
+		fail(Error::Config, problem);
+		return;
+	}
 	const QUrl url = endpoint(baseUrl(m_profile));
 	QNetworkRequest request(url);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -743,8 +756,6 @@ void PictureStory::send(bool withPicture)
 	m_model = modelToUse;
 	if (m_sceneStage) {
 		m_visionModel = modelToUse;
-	} else {
-		m_writerModel = modelToUse;
 	}
 	log(QStringLiteral("Story: asked %1 for %2").arg(modelToUse, m_key), Logger::Info);
 }
@@ -759,7 +770,6 @@ void PictureStory::finished()
 	const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 	const QByteArray data = reply->readAll();
 	const QJsonObject root = QJsonDocument::fromJson(data).object();
-	const QString key = m_key;
 	reply->deleteLater();
 
 	QString text;
@@ -785,7 +795,8 @@ void PictureStory::finished()
 	}
 
 	QString error = root.value("error").toObject().value("message").toString();
-	if (error.isEmpty()) {
+	// errorString() is "Unknown error" when the transfer itself went fine; only a real transport error has a reason.
+	if (error.isEmpty() && reply->error() != QNetworkReply::NoError) {
 		error = reply->errorString();
 	}
 	// A reasoning model that answered nothing but its own thinking: give it one more chance with more room.
@@ -821,6 +832,17 @@ void PictureStory::finished()
 		} else {
 			kind = Error::InvalidModel;
 			message = tr("The provider rejected the request (HTTP %1): %2").arg(status).arg(error);
+		}
+	}
+
+	// An automatic choice the provider no longer serves would otherwise be reused for a week: forget it, so the
+	// next story looks the list up again instead of failing the same way.
+	if (kind == Error::InvalidModel && autoModel(m_profile)) {
+		if (m_model == cachedAutoModel(m_profile)) {
+			setCachedAutoModel(m_profile, {});
+		}
+		if (m_model == cachedAutoTextModel(m_profile)) {
+			setCachedAutoTextModel(m_profile, {});
 		}
 	}
 

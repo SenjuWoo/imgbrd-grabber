@@ -1,12 +1,18 @@
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QImage>
+#include <QLabel>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
+#include <QProgressDialog>
+#include <QPushButton>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QScopedPointer>
@@ -16,6 +22,7 @@
 #include <functional>
 #include "catch.h"
 #include "ai/picture-story.h"
+#include "ai/story-dialog.h"
 #include "ai/story-models.h"
 #include "backup.h"
 #include "models/image.h"
@@ -797,4 +804,205 @@ TEST_CASE("The model list is read for free vision models only", "[gui][story]")
 	// Nothing free and capable leaves paid models at the back, never picked automatically.
 	REQUIRE(models.last().id == "vendor/paid-vision");
 	REQUIRE_FALSE(models.last().free);
+}
+
+TEST_CASE("An empty answer says no story came back instead of an unknown error", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+
+	FakeNetwork network;
+	network.answers = {R"({"choices":[{"message":{"content":""}}]})"};
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy ready(&story, &PictureStory::ready);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(taggedImage(&profile), {}, true);
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+
+	REQUIRE(ready.count() == 0);
+	REQUIRE(failed.count() == 1);
+	REQUIRE(story.errorKind() == PictureStory::Error::Provider);
+	REQUIRE(failed.first().at(1).toString() == "The AI provider returned no story.");
+}
+
+TEST_CASE("A story without a scene pass names no vision model from an earlier one", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+	PictureStory::setQuality(&profile, true);
+
+	const QString path = QDir(directory.path()).filePath("picture.png");
+	QImage picture(32, 32, QImage::Format_RGB32);
+	picture.fill(Qt::darkYellow);
+	REQUIRE(picture.save(path));
+
+	FakeNetwork network;
+	network.answers = {
+		R"({"choices":[{"message":{"content":"Characters: one\nActions: standing"}}]})",
+		R"({"choices":[{"message":{"content":"The first story."}}]})",
+	};
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy ready(&story, &PictureStory::ready);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(taggedImage(&profile), path);
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+	REQUIRE(ready.count() == 1);
+	REQUIRE(story.visionModel() == "vendor/vision-model");
+
+	// The same writer, quality off: one pass, so no model read the scene.
+	PictureStory::setQuality(&profile, false);
+	ready.clear();
+	story.generate(taggedImage(&profile), path);
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+	REQUIRE(failed.count() == 0);
+	REQUIRE(ready.count() == 1);
+	REQUIRE(network.bodies.size() == 3);
+	REQUIRE(story.visionModel().isEmpty());
+}
+
+TEST_CASE("A later pass re-checks the settings before it sends the key", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+	PictureStory::setQuality(&profile, true);
+
+	const QString path = QDir(directory.path()).filePath("picture.png");
+	QImage picture(32, 32, QImage::Format_RGB32);
+	picture.fill(Qt::darkBlue);
+	REQUIRE(picture.save(path));
+
+	FakeNetwork network;
+	network.answers = {R"({"choices":[{"message":{"content":"Characters: one\nActions: standing"}}]})"};
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy ready(&story, &PictureStory::ready);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(taggedImage(&profile), path);
+	REQUIRE(network.bodies.size() == 1);
+
+	// The scene pass is out; meanwhile the base URL is changed to a remote plain-http server.
+	profile.getSettings()->setValue("Story/baseUrl", "http://example.com/v1");
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+
+	REQUIRE(ready.count() == 0);
+	REQUIRE(failed.count() == 1);
+	REQUIRE(story.errorKind() == PictureStory::Error::Config);
+	REQUIRE(network.bodies.size() == 1);
+}
+
+TEST_CASE("An automatic model the provider no longer serves is looked up again next time", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+	PictureStory::setAutoModel(&profile, true);
+	PictureStory::setCachedAutoModel(&profile, "vendor/gone");
+	REQUIRE(PictureStory::cachedAutoModel(&profile) == "vendor/gone");
+
+	const QString path = QDir(directory.path()).filePath("picture.png");
+	QImage picture(32, 32, QImage::Format_RGB32);
+	picture.fill(Qt::darkGray);
+	REQUIRE(picture.save(path));
+
+	FakeNetwork network;
+	network.status = 404;
+	network.answers = {R"({"error":{"message":"No endpoints found for vendor/gone"}})"};
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(taggedImage(&profile), path);
+	spinUntil([&]() { return failed.count() > 0; });
+
+	REQUIRE(failed.count() == 1);
+	REQUIRE(story.errorKind() == PictureStory::Error::InvalidModel);
+	REQUIRE(network.bodies.first().contains("\"model\":\"vendor/gone\""));
+	REQUIRE(PictureStory::cachedAutoModel(&profile).isEmpty());
+}
+
+TEST_CASE("A model list nobody waits for is cancelled with its catalogue", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	Profile profile(directory.path());
+	prepareStory(&profile);
+
+	FakeNetwork network;
+	auto *catalog = new StoryModelCatalog(&profile, nullptr, &network);
+	catalog->fetch();
+	const QPointer<QNetworkReply> pending = network.findChild<QNetworkReply*>();
+	REQUIRE_FALSE(pending.isNull());
+
+	// What PictureStory::abort() does with a lookup still in flight.
+	delete catalog;
+	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	REQUIRE(pending.isNull());
+}
+
+TEST_CASE("Clearing the API key fails when the key file stays behind", "[gui][story]")
+{
+	#ifdef Q_OS_WIN
+		QTemporaryDir directory;
+		REQUIRE(directory.isValid());
+		Profile profile(directory.path());
+		REQUIRE(PictureStory::setApiKey(&profile, "secret"));
+
+		// A second handle keeps the file open, so Windows refuses to delete it.
+		QFile lock(QDir(directory.path()).filePath("story-key.dat"));
+		REQUIRE(lock.open(QIODevice::ReadOnly));
+		REQUIRE_FALSE(PictureStory::setApiKey(&profile, QString()));
+		lock.close();
+
+		REQUIRE(PictureStory::apiKey(&profile) == "secret");
+		REQUIRE(PictureStory::setApiKey(&profile, QString()));
+		REQUIRE(PictureStory::apiKey(&profile).isEmpty());
+	#endif
+}
+
+TEST_CASE("Looking up vision models without usable settings never leaves a spinner open", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	// The default remote provider and no key: nothing may be asked, so the dialog never touches the network.
+	REQUIRE_FALSE(PictureStory::configured(&profile));
+
+	StoryDialog dialog(&profile, taggedImage(&profile));
+	const QList<QLabel*> labels = dialog.findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly);
+	REQUIRE(labels.size() == 1);
+	// Provider error text is shown as text, never rendered as HTML.
+	REQUIRE(labels.first()->textFormat() == Qt::PlainText);
+
+	QPushButton *find = nullptr;
+	for (QPushButton *button : dialog.findChildren<QPushButton*>()) {
+		if (button->text().startsWith(QLatin1String("Find vision models"))) {
+			find = button;
+		}
+	}
+	REQUIRE(find != nullptr);
+
+	// Cancels a waiting spinner, if one is up, so a failure here never hangs the run.
+	bool spinner = false;
+	QTimer::singleShot(0, &dialog, [&spinner, &dialog]() {
+		for (QProgressDialog *progress : dialog.findChildren<QProgressDialog*>()) {
+			if (progress->isVisible()) {
+				spinner = true;
+				progress->cancel();
+			}
+		}
+	});
+	find->click();
+	QApplication::processEvents();
+
+	REQUIRE_FALSE(spinner);
+	REQUIRE(labels.first()->text().contains("key"));
 }

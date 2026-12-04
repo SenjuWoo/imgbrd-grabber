@@ -247,6 +247,9 @@ TEST_CASE("Discover learns from ratings and hides rated, blacklisted and dismiss
 		return viewer != nullptr;
 	}, 3000));
 	viewer->close();
+	// The viewer deletes itself later and saves its video volume then. That must happen while this profile
+	// exists: afterwards it wrote a settings.ini into the temp folder that was already removed.
+	QCoreApplication::sendPostedEvents(viewer, QEvent::DeferredDelete);
 }
 
 TEST_CASE("Discover samples newest posts to learn how common tags are on each source", "[library][home][discovery]")
@@ -935,6 +938,48 @@ TEST_CASE("A source that never answers a Discover round rests instead of stallin
 	feed.restart();
 	feed.fetchMore();
 	REQUIRE(QTest::qWaitFor([&shown]() { return shown == 2; }, 12000));
+}
+
+// Not part of the gate: prints what a long feed costs the GUI thread. Run with "[discoverbench]".
+TEST_CASE("Picture grid cost with a long feed", "[.][discoverbench]")
+{
+	ImageGridView grid;
+	grid.resize(1400, 900);
+	grid.show();
+	REQUIRE(QTest::qWaitForWindowExposed(&grid));
+	QPixmap preview(180, 240);
+	preview.fill(Qt::darkCyan);
+	int next = 0;
+	const auto batch = [&next, &preview](int count) {
+		QList<ImageGridItem> tiles;
+		for (int i = 0; i < count; ++i) {
+			ImageGridItem tile;
+			tile.key = QStringLiteral("k%1").arg(next++);
+			tile.pixmap = preview;
+			tiles.append(tile);
+		}
+		return tiles;
+	};
+	for (const int size : {0, 1000, 5000, 20000}) {
+		grid.gridModel()->append(batch(size - grid.gridModel()->rowCount()));
+		QCoreApplication::processEvents();
+		grid.scrollToBottom();
+		QCoreApplication::processEvents();
+		QElapsedTimer clock;
+		clock.start();
+		grid.gridModel()->append(batch(20));
+		QCoreApplication::processEvents();
+		const qint64 append = clock.nsecsElapsed();
+		clock.restart();
+		grid.viewport()->repaint();
+		const qint64 paint = clock.nsecsElapsed();
+		clock.restart();
+		grid.scrollToBottom();
+		QCoreApplication::processEvents();
+		grid.viewport()->repaint();
+		const qint64 scroll = clock.nsecsElapsed();
+		WARN("grid with " << size << " tiles: append 20 = " << append / 1000 << " us, repaint = " << paint / 1000 << " us, scroll to end + repaint = " << scroll / 1000 << " us");
+	}
 }
 
 TEST_CASE("Restoring tabs keeps the chosen sources, and ticking a source remembers it", "[library][home][session]")

@@ -1,4 +1,5 @@
 #include "viewer/library-batch-source-dialog.h"
+#include <utility>
 #include <QDialogButtonBox>
 #include <QFileInfo>
 #include <QJsonObject>
@@ -146,7 +147,7 @@ void LibraryBatchSourceDialog::nextJob()
 	m_progress->setValue(m_job);
 	m_steps.clear();
 	for (const QString &hash : m_jobs[m_job].hashes) {
-		for (const QString &site : qAsConst(m_sites)) {
+		for (const QString &site : std::as_const(m_sites)) {
 			m_steps.append({ hash, site });
 		}
 	}

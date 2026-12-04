@@ -65,17 +65,27 @@ void StoryStore::setStory(const QString &key, const QString &text, const QString
 	if (key.isEmpty() || text.trimmed().isEmpty()) {
 		return;
 	}
-	load();
+	reload();
 	m_stories.insert(key, {text.trimmed(), model, QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)});
 	save();
 }
 
 void StoryStore::remove(const QString &key)
 {
-	load();
+	reload();
 	if (m_stories.remove(key) > 0) {
 		save();
 	}
+}
+
+// Writes start from the file, not from what this instance read earlier: another store (the story dialog while
+// the favorites batch runs) may have saved since, and writing a stale copy back would drop its stories.
+void StoryStore::reload()
+{
+	m_loaded = false;
+	m_saveBlocked = false;
+	m_stories.clear();
+	load();
 }
 
 void StoryStore::load() const
@@ -127,7 +137,7 @@ void StoryStore::save() const
 	for (auto it = m_stories.constBegin(); it != m_stories.constEnd(); ++it) {
 		root.insert(it.key(), QJsonObject {{"text", it->text}, {"model", it->model}, {"at", it->at}});
 	}
-	if (ensureFileParent(m_path)) {
-		safeWriteFile(m_path, QJsonDocument(root).toJson(QJsonDocument::Compact));
+	if (!ensureFileParent(m_path) || !safeWriteFile(m_path, QJsonDocument(root).toJson(QJsonDocument::Compact))) {
+		log(QStringLiteral("Stories: could not write `%1`; the last change is not saved.").arg(m_path), Logger::Error);
 	}
 }
