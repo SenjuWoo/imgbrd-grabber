@@ -1,4 +1,5 @@
 #include "viewer/library-health-dialog.h"
+#include <utility>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileInfo>
@@ -78,7 +79,7 @@ void LibraryHealthDialog::refresh()
 		? tr("%n picture(s), %1 liked, %2 favorites. Nothing to fix.", "", m_health.total).arg(m_health.liked).arg(m_health.favorites)
 		: tr("%n picture(s), %1 liked, %2 favorites. %3 kind(s) of problem found. Nothing here changes a picture until you press Remove.", "", m_health.total).arg(m_health.liked).arg(m_health.favorites).arg(m_health.issues.size()));
 	m_issues->clear();
-	for (const auto &issue : qAsConst(m_health.issues)) {
+	for (const auto &issue : std::as_const(m_health.issues)) {
 		auto *item = new QListWidgetItem(QStringLiteral("%1 (%2)").arg(issue.title).arg(issue.keys.size()), m_issues);
 		item->setData(Qt::UserRole, issue.id);
 	}

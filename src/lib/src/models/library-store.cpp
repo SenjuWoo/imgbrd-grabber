@@ -1219,7 +1219,8 @@ bool LibraryStore::restoreFrom(const QString &path)
 		return false;
 	}
 	if (!execute("DETACH DATABASE library_restore")) {
-		return false;
+		// The restore is committed: reporting a failure here would make callers undo the files restored around it.
+		log(QStringLiteral("Library restored, but its validation copy could not be detached: %1").arg(m_error), Logger::Warning);
 	}
 	pruneRestoreBackups(backup);
 	emit imageChanged(QString());

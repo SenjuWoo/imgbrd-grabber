@@ -139,7 +139,6 @@ class PictureStory : public QObject
 		QString m_localDataUrl;
 		QString m_model;
 		QString m_visionModel;
-		QString m_writerModel;
 		bool m_allowTagsOnly = false;
 		bool m_quality = false;
 		bool m_sceneStage = false;

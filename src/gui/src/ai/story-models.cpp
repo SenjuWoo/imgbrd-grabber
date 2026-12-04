@@ -19,6 +19,18 @@ StoryModelCatalog::StoryModelCatalog(Profile *profile, QObject *parent, QNetwork
 	: QObject(parent), m_profile(profile), m_manager(manager != nullptr ? manager : new QNetworkAccessManager(this))
 {}
 
+StoryModelCatalog::~StoryModelCatalog()
+{
+	if (m_reply != nullptr) {
+		QNetworkReply *reply = m_reply;
+		m_reply = nullptr;
+		// Disconnected first: abort() emits finished() at once, and that answer must not reach a caller that is gone.
+		disconnect(reply, nullptr, this, nullptr);
+		reply->abort();
+		reply->deleteLater();
+	}
+}
+
 /**
  * Parses an OpenAI-compatible `/models` answer. OpenRouter describes modalities and pricing per model; LM Studio
  * and plain OpenAI-compatible servers often list nothing but an id, which simply means "not known to be vision".

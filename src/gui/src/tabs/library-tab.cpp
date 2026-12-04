@@ -1,4 +1,5 @@
 #include "tabs/library-tab.h"
+#include <utility>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -1065,7 +1066,7 @@ void LibraryTab::finishImport()
 	// Loved import: like what the folder brought, keep a list so one click can take it back.
 	QStringList lovedKeys;
 	if (m_importLoved) {
-		for (const QString &key : qAsConst(m_importKeys)) {
+		for (const QString &key : std::as_const(m_importKeys)) {
 			const auto entry = m_store->entry(key);
 			if (!entry.liked && !entry.favorite && m_store->setLiked(key, true)) {
 				lovedKeys.append(key);

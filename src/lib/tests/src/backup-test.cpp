@@ -372,10 +372,59 @@ TEST_CASE("Invalid Library backups and failed media restores preserve current ca
 		REQUIRE(!loadBackup(profile.data(), archive));
 		REQUIRE(QFile::exists(QDir(collision).filePath("keep.txt")));
 	}
+	SECTION("A failure part way puts back the files already restored")
+	{
+		const auto readBytes = [](const QString &path) {
+			QFile file(path);
+			return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+		};
+		const QString settingsPath = directory.filePath("settings.ini");
+		const QString wordsPath = directory.filePath("wordsc.txt");
+		const QByteArray settingsBefore = readBytes(settingsPath);
+		const bool wordsExisted = QFile::exists(wordsPath);
+		const QByteArray wordsBefore = readBytes(wordsPath);
+		REQUIRE(!settingsBefore.isEmpty());
+		const QString settings = incomingDirectory.filePath("settings.ini");
+		const QString words = incomingDirectory.filePath("wordsc.txt");
+		const QString history = incomingDirectory.filePath("history.txt");
+		REQUIRE(safeWriteFile(settings, "[General]\nkeep=overwrite\n"));
+		REQUIRE(safeWriteFile(words, "incoming_word\n"));
+		REQUIRE(safeWriteFile(history, "incoming history\n"));
+		files.insert(settings, "settings.ini");
+		files.insert(words, "wordsc.txt");
+		files.insert(history, "filenamehistory.txt");
+		// settings.ini and wordsc.txt are restored before filenamehistory.txt, which a folder blocks.
+		REQUIRE(QDir().mkpath(directory.filePath("filenamehistory.txt")));
+		REQUIRE(createZip(archive, files));
+		REQUIRE(!loadBackup(profile.data(), archive));
+		REQUIRE(readBytes(settingsPath) == settingsBefore);
+		REQUIRE(QFile::exists(wordsPath) == wordsExisted);
+		REQUIRE(readBytes(wordsPath) == wordsBefore);
+	}
 	REQUIRE(profile->library() == store);
 	REQUIRE(store->collections().size() == 1);
 	REQUIRE(store->collections().first().name == "Keep my collection");
 	REQUIRE(profile->md5Exists("0123456789abcdef0123456789abcdef").contains("tests/resources/image_1x1.png"));
+}
+
+TEST_CASE("Each restore writes web service icons into its own profile", "[backup]")
+{
+	QTemporaryDir incomingDirectory, firstDirectory, secondDirectory;
+	REQUIRE(incomingDirectory.isValid());
+	REQUIRE(firstDirectory.isValid());
+	REQUIRE(secondDirectory.isValid());
+	const QString icon = incomingDirectory.filePath("1.ico");
+	REQUIRE(safeWriteFile(icon, "icon bytes"));
+	QHash<QString, QString> files;
+	files.insert(icon, "webservices/1.ico");
+	const QString archive = incomingDirectory.filePath("icons.zip");
+	REQUIRE(createZip(archive, files));
+	const QScopedPointer<Profile> first(makeLibraryProfile(firstDirectory.path()));
+	const QScopedPointer<Profile> second(makeLibraryProfile(secondDirectory.path()));
+	REQUIRE(loadBackup(first.data(), archive));
+	REQUIRE(loadBackup(second.data(), archive));
+	REQUIRE(QFile::exists(firstDirectory.filePath("webservices/1.ico")));
+	REQUIRE(QFile::exists(secondDirectory.filePath("webservices/1.ico")));
 }
 
 TEST_CASE("Library restore rolls back when insertion fails", "[library][backup]")

@@ -11,6 +11,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSet>
@@ -56,6 +57,8 @@ StoryDialog::StoryDialog(Profile *profile, const QSharedPointer<Image> &image, Q
 
 	m_status = new QLabel(this);
 	m_status->setWordWrap(true);
+	// Provider error messages land here: shown as text, never rendered as HTML.
+	m_status->setTextFormat(Qt::PlainText);
 
 	// Provider settings; hidden once a key is saved, reachable from the button below.
 	m_settings = new QWidget(this);
@@ -207,8 +210,14 @@ void StoryDialog::pickVisionModel()
 {
 	// The provider's own list decides here too; nothing paid is ever chosen without the user seeing it.
 	saveSettings();
+	// A lookup these settings cannot make fails before the wait starts, and nothing would ever close the spinner.
+	const QString problem = PictureStory::settingsProblem(m_profile);
+	if (!problem.isEmpty()) {
+		m_status->setText(problem);
+		return;
+	}
 	auto *catalog = new StoryModelCatalog(m_profile, this);
-	// Parent-owned and only closed, never destroyed while replies are still in flight.
+	// Both are released once the wait is over, after the catalogue can no longer reach the progress dialog.
 	auto *progress = new QProgressDialog(tr("Reading the model list…"), tr("Cancel"), 0, 0, this);
 	progress->setWindowModality(Qt::WindowModal);
 	progress->setMinimumDuration(0);
@@ -245,6 +254,10 @@ void StoryDialog::pickVisionModel()
 	});
 	catalog->fetch();
 	progress->exec();
+	// Cancel ends the lookup too: a list that arrives later must not open a picker the user already dismissed.
+	disconnect(catalog, nullptr, this, nullptr);
+	catalog->deleteLater();
+	progress->deleteLater();
 }
 
 void StoryDialog::generate(bool tagsOnly)
@@ -298,6 +311,14 @@ namespace
 				}
 			}
 
+			~StoryBatch() override
+			{
+				// The progress dialog belongs to the parent window, which outlives many batches.
+				if (m_progress != nullptr) {
+					m_progress->deleteLater();
+				}
+			}
+
 			void run()
 			{
 				if (m_images.isEmpty()) {
@@ -323,7 +344,10 @@ namespace
 					if (m_progress != nullptr) {
 						m_progress->close();
 					}
-					QMessageBox::warning(m_parent, tr("Story"), tr("Stopped after %n story(ies): %1", "", m_index).arg(error));
+					QMessageBox box(QMessageBox::Warning, tr("Story"), tr("Stopped after %n story(ies): %1", "", m_index).arg(error), QMessageBox::Ok, m_parent);
+					// The reason comes from the provider: shown as text, never rendered as HTML.
+					box.setTextFormat(Qt::PlainText);
+					box.exec();
 					deleteLater();
 				});
 				next();
@@ -346,6 +370,10 @@ namespace
 				if (m_progress != nullptr) {
 					m_progress->setValue(m_index);
 				}
+				// A modal progress dialog processes events inside setValue(): Stop may have been pressed just now.
+				if (m_stopped) {
+					return;
+				}
 				// m_index only moves in ready(), so the story is saved under the picture it was written for.
 				m_writer->generate(m_images.at(m_index), m_paths.value(m_index));
 			}
@@ -354,7 +382,7 @@ namespace
 			QWidget *m_parent;
 			StoryStore m_store;
 			PictureStory *m_writer;
-			QProgressDialog *m_progress = nullptr;
+			QPointer<QProgressDialog> m_progress;
 			QStringList m_keys;
 			QStringList m_paths;
 			QList<QSharedPointer<Image>> m_images;

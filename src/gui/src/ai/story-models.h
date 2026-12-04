@@ -3,6 +3,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 
 
@@ -34,6 +35,8 @@ class StoryModelCatalog : public QObject
 
 	public:
 		explicit StoryModelCatalog(Profile *profile, QObject *parent = nullptr, QNetworkAccessManager *manager = nullptr);
+		/** Cancels a lookup still in flight, silently: nobody is waiting for its answer any more. */
+		~StoryModelCatalog() override;
 
 		void fetch();
 		/** Parses an OpenAI-compatible model list; separate so the rules can be tested without a network. */
@@ -46,7 +49,8 @@ class StoryModelCatalog : public QObject
 	private:
 		Profile *m_profile;
 		QNetworkAccessManager *m_manager;
-		QNetworkReply *m_reply = nullptr;
+		// Guarded: a shared manager can be destroyed, and its replies with it, before this catalogue is.
+		QPointer<QNetworkReply> m_reply;
 };
 
 #endif // STORY_MODELS_H

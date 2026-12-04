@@ -1,11 +1,15 @@
 #include "backup.h"
+#include <QDir>
 #include <QFile>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QList>
+#include <QMap>
 #include <QScopeGuard>
 #include <QHash>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <iterator>
 #include "functions.h"
 #include "logger.h"
 #include "models/favorite.h"
@@ -39,7 +43,53 @@ namespace
 		return true;
 	}
 
-	bool restoreBackupDirectory(const QString &source, const QString &target)
+	/**
+	 * Remembers what each restored file replaced, so a restore that fails part way puts the profile back as it was
+	 * instead of leaving it half old and half new.
+	 */
+	class RestoreJournal
+	{
+		public:
+			bool isValid() const
+			{
+				return m_saved.isValid();
+			}
+
+			bool replace(const QString &source, const QString &target)
+			{
+				Entry entry { target, QString() };
+				if (QFileInfo::exists(target)) {
+					entry.saved = m_saved.filePath(QString::number(m_entries.count()));
+					if (!QFile::copy(target, entry.saved)) {
+						return false;
+					}
+				}
+				m_entries.append(entry);
+				return atomicCopyFile(source, target);
+			}
+
+			void rollback()
+			{
+				for (auto it = m_entries.crbegin(); it != m_entries.crend(); ++it) {
+					const bool undone = it->saved.isEmpty() ? (!QFileInfo::exists(it->target) || QFile::remove(it->target)) : atomicCopyFile(it->saved, it->target);
+					if (!undone) {
+						log(QStringLiteral("Restore failed and `%1` could not be put back as it was").arg(it->target), Logger::Error);
+					}
+				}
+				m_entries.clear();
+			}
+
+		private:
+			struct Entry
+			{
+				QString target;
+				QString saved;
+			};
+			QTemporaryDir m_saved;
+			QList<Entry> m_entries;
+	};
+
+	bool restoreBackupDirectory(const QString &source, const QString &target, RestoreJournal &journal)
 	{
 		if (!QFileInfo::exists(source)) {
 			return true;
@@ -58,7 +108,7 @@ namespace
 				return false;
 			}
 			const QString parent = canonicalTarget.relativeFilePath(QFileInfo(QFileInfo(destination).absolutePath()).canonicalFilePath());
-			if (parent == ".." || parent.startsWith("../") || QDir::isAbsolutePath(parent) || !atomicCopyFile(it.key(), destination)) {
+			if (parent == ".." || parent.startsWith("../") || QDir::isAbsolutePath(parent) || !journal.replace(it.key(), destination)) {
 				return false;
 			}
 		}
@@ -224,6 +274,16 @@ bool loadBackup(Profile *profile, const QString &filePath)
 		}
 	});
 
+	// Declared after the MD5 guard so files are put back before the MD5 database reopens.
+	RestoreJournal journal;
+	if (!journal.isValid()) {
+		log("Failed to create temporary directory to keep the files a restore replaces", Logger::Error);
+		return false;
+	}
+	auto undo = qScopeGuard([&journal]() {
+		journal.rollback();
+	});
+
 	// Common files
 	static const QStringList backupFiles { "settings.ini", "favorites.json", "viewitlater.txt", "ignore.txt", "wordsc.txt", "blacklist.txt", "monitors.json", "history.json", "md5s.txt", "md5s.sqlite", "filenamehistory.txt", "discover.json", "discover-seen.txt", "stories.json" };
 	for (const QString &file : backupFiles) {
@@ -231,15 +291,15 @@ bool loadBackup(Profile *profile, const QString &filePath)
 		const QString target = profile->getPath() + "/" + file;
 
 		if (QFile::exists(source)) {
-			if (QFileInfo(target).isSymLink() || !atomicCopyFile(source, target)) {
+			if (QFileInfo(target).isSymLink() || !journal.replace(source, target)) {
 				log("Could not restore " + file, Logger::Error);
 				return false;
 			}
 		}
 	}
 
-	// Directories
-	static const QMap<QString, QString> backupDirs {
+	// Directories (not static: the targets belong to this profile, not to the first one restored into)
+	const QMap<QString, QString> backupDirs {
 		{"thumbs/", savePath("thumbs")},
 		{"webservices/", profile->getPath() + "/webservices/"},
 	};
@@ -247,17 +307,18 @@ bool loadBackup(Profile *profile, const QString &filePath)
 		const QString source = tmpDir.filePath(it.key());
 		const QString &target = it.value();
 
-		if (!restoreBackupDirectory(source, target)) {
+		if (!restoreBackupDirectory(source, target, journal)) {
 			log("Could not restore " + it.key(), Logger::Error);
 			return false;
 		}
 	}
 
-	if (!restoreBackupDirectory(tmpDir.filePath("library-media"), profile->getPath() + "/library-media")
+	if (!restoreBackupDirectory(tmpDir.filePath("library-media"), profile->getPath() + "/library-media", journal)
 		|| (QFileInfo::exists(libraryFile) && !profile->library()->restoreFrom(libraryFile))) {
 		log("Could not restore the Library and its managed media", Logger::Error);
 		return false;
 	}
+	undo.dismiss();
 
 	if (md5Database != nullptr) {
 		md5Database->load();

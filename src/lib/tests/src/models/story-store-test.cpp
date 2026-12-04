@@ -35,6 +35,28 @@ TEST_CASE("Stories are kept per picture and still there after a restart", "[stor
 	REQUIRE(StoryStore(directory.path()).count() == 1);
 }
 
+TEST_CASE("Two stores open at once never drop each other's stories", "[story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+
+	// The favorites batch keeps one store for its whole run while the story dialog writes through its own.
+	StoryStore batch(directory.path());
+	REQUIRE(batch.count() == 0);
+	StoryStore(directory.path()).setStory("dialog", "Written from the dialog.", "model-a");
+	batch.setStory("batch", "Written by the batch.", "model-b");
+
+	StoryStore check(directory.path());
+	REQUIRE(check.story("dialog") == "Written from the dialog.");
+	REQUIRE(check.story("batch") == "Written by the batch.");
+
+	// A story removed elsewhere is not brought back by the next write of the long-lived store.
+	StoryStore(directory.path()).remove("dialog");
+	batch.setStory("batch-2", "Written later by the batch.", "model-b");
+	REQUIRE_FALSE(StoryStore(directory.path()).contains("dialog"));
+	REQUIRE(StoryStore(directory.path()).count() == 2);
+}
+
 TEST_CASE("Stories survive a damaged store instead of being overwritten by it", "[story]")
 {
 	QTemporaryDir directory;
