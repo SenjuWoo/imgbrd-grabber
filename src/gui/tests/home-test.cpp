@@ -3,6 +3,7 @@
 #include <QSpinBox>
 #include <QFileInfo>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QItemSelectionModel>
 #include <QJsonArray>
@@ -29,6 +30,7 @@
 #include "discover-dialogs.h"
 #include "discovery-feed.h"
 #include "models/image.h"
+#include "models/library-recommendations.h"
 #include "models/library-store.h"
 #include "models/profile.h"
 #include "models/site.h"
@@ -105,6 +107,43 @@ namespace
 		QFile file(DiscoveryFeed::statePath(profile->getPath()));
 		REQUIRE(file.open(QIODevice::WriteOnly));
 		REQUIRE(file.write(QJsonDocument(QJsonObject {{"version", 2}, {"background", background}}).toJson()) > 0);
+	}
+
+	// Two sources of the same type with one rated tag each, so every Discover round asks both of them once.
+	Profile *twoSourceProfile(const QTemporaryDir &directory)
+	{
+		const QString sourceDir = QDir::cleanPath(QFileInfo(QString::fromUtf8(__FILE__)).absolutePath() + "/../../sites");
+		const QString target = directory.path() + "/sites/Danbooru (2.0)";
+		REQUIRE(QDir().mkpath(target + "/second.test"));
+		{
+			QFile sites(target + "/sites.txt");
+			REQUIRE(sites.open(QIODevice::WriteOnly));
+			REQUIRE(sites.write("danbooru.donmai.us\nsecond.test") > 0);
+		}
+		REQUIRE(QFile::copy(sourceDir + "/Danbooru (2.0)/danbooru.donmai.us/defaults.ini", target + "/second.test/defaults.ini"));
+		Profile *profile = makeLibraryProfile(directory.path());
+		Site *first = jsonDanbooru(profile);
+		Site *second = profile->getSites().value("second.test");
+		REQUIRE(second != nullptr);
+		second->setSetting("sources/usedefault", false, true);
+		second->setSetting("sources/source_1", "Json", "Xml");
+		second->setSetting("sources/source_2", "", "Json");
+		second->setSetting("sources/source_3", "", "Regex");
+		second->setSetting("sources/source_4", "", "Rss");
+		second->loadConfig();
+		profile->getSettings()->setValue("sites", QStringList{first->url(), second->url()});
+		{
+			// Each source knows one of the two tags, so every batch has a request for each of them.
+			const QJsonObject forests {{"posts", 400}, {"tags", QJsonObject {{"forest", 4}}}};
+			const QJsonObject rivers {{"posts", 400}, {"tags", QJsonObject {{"river", 4}}}};
+			QFile file(DiscoveryFeed::statePath(profile->getPath()));
+			REQUIRE(file.open(QIODevice::WriteOnly));
+			REQUIRE(file.write(QJsonDocument(QJsonObject {{"version", 2}, {"background", QJsonObject {{first->url(), forests}, {second->url(), rivers}}}}).toJson()) > 0);
+		}
+		// Discover searches a general tag on the sources where it was rated, so each source gets its own.
+		saveRated(profile, 801, QString(32, '8'), "forest", true);
+		saveRated(profile, 802, QString(32, '9'), "river", true, second);
+		return profile;
 	}
 }
 
@@ -796,38 +835,7 @@ TEST_CASE("A failed source does not stop Discover from asking the others", "[lib
 	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });
 	QTemporaryDir directory;
 	REQUIRE(directory.isValid());
-	// A second site of the same source type, so one can fail while the other answers.
-	const QString sourceDir = QDir::cleanPath(QFileInfo(QString::fromUtf8(__FILE__)).absolutePath() + "/../../sites");
-	const QString target = directory.path() + "/sites/Danbooru (2.0)";
-	REQUIRE(QDir().mkpath(target + "/second.test"));
-	{
-		QFile sites(target + "/sites.txt");
-		REQUIRE(sites.open(QIODevice::WriteOnly));
-		REQUIRE(sites.write("danbooru.donmai.us\nsecond.test") > 0);
-	}
-	REQUIRE(QFile::copy(sourceDir + "/Danbooru (2.0)/danbooru.donmai.us/defaults.ini", target + "/second.test/defaults.ini"));
-	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
-	Site *first = jsonDanbooru(profile.data());
-	Site *second = profile->getSites().value("second.test");
-	REQUIRE(second != nullptr);
-	second->setSetting("sources/usedefault", false, true);
-	second->setSetting("sources/source_1", "Json", "Xml");
-	second->setSetting("sources/source_2", "", "Json");
-	second->setSetting("sources/source_3", "", "Regex");
-	second->setSetting("sources/source_4", "", "Rss");
-	second->loadConfig();
-	profile->getSettings()->setValue("sites", QStringList{first->url(), second->url()});
-	{
-		// Each source knows one of the two tags, so every batch has a request for each of them.
-		const QJsonObject forests {{"posts", 400}, {"tags", QJsonObject {{"forest", 4}}}};
-		const QJsonObject rivers {{"posts", 400}, {"tags", QJsonObject {{"river", 4}}}};
-		QFile file(DiscoveryFeed::statePath(profile->getPath()));
-		REQUIRE(file.open(QIODevice::WriteOnly));
-		REQUIRE(file.write(QJsonDocument(QJsonObject {{"version", 2}, {"background", QJsonObject {{first->url(), forests}, {second->url(), rivers}}}}).toJson()) > 0);
-	}
-	// Discover searches a general tag on the sources where it was rated, so each source gets its own.
-	saveRated(profile.data(), 801, QString(32, '8'), "forest", true);
-	saveRated(profile.data(), 802, QString(32, '9'), "river", true, second);
+	const QScopedPointer<Profile> profile(twoSourceProfile(directory));
 
 	// One request fails; the other only finds pictures already in Library.
 	const QString known = writePosts(directory, "known.json", {post(801, QString(32, '8'), "forest"), post(802, QString(32, '9'), "river")});
@@ -848,6 +856,85 @@ TEST_CASE("A failed source does not stop Discover from asking the others", "[lib
 		}
 		return started >= 2;
 	}, 10000));
+}
+
+TEST_CASE("Discover does not wait for a rate-limited source", "[library][home][discovery]")
+{
+	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(twoSourceProfile(directory));
+	for (Site *site : profile->getSites()) {
+		site->setSetting("download/throttle_retry", 3, 60); // The limited request asks again after 3 s.
+	}
+	// One of the two requests is refused with 429; the other answers. Which source draws the 429 does not matter.
+	CustomNetworkAccessManager::NextFiles.enqueue("429");
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "quick.json", {post(901, QString(32, '1'), "forest river"), post(902, QString(32, '2'), "forest river lake")}));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "a.png", Qt::red));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "b.png", Qt::blue));
+	// What the limited source answers once its wait is over.
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "late.json", {post(903, QString(32, '3'), "forest river"), post(904, QString(32, '4'), "forest river lake")}));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "c.png", Qt::green));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "d.png", Qt::yellow));
+
+	LibraryRecommendations recommendations(profile.data());
+	DiscoveryFeed feed(profile.data(), &recommendations);
+	int shown = 0;
+	QObject::connect(&feed, &DiscoveryFeed::itemsReady, &feed, [&shown](const QList<DiscoveryItem> &items) { shown += int(items.size()); });
+	QElapsedTimer clock;
+	clock.start();
+	feed.fetchMore();
+	REQUIRE(feed.isBusy());
+	REQUIRE(QTest::qWaitFor([&feed]() { return !feed.isBusy(); }, 15000));
+	const qint64 waited = clock.elapsed();
+	WARN("Discover round with one rate-limited source: ready for the next round after " << waited << " ms, " << shown << " picture(s) shown");
+	// The feed is ready for more as soon as the source that answered is shown, not after the other one's wait.
+	REQUIRE(shown == 2);
+	REQUIRE(waited < 2000);
+	// The limited source is not asked again on top of its waiting request, and its answer is not lost.
+	REQUIRE(QTest::qWaitFor([&shown]() { return shown == 4; }, 15000));
+	REQUIRE(QTest::qWaitFor([&feed]() { return !feed.isBusy(); }, 5000));
+	REQUIRE(CustomNetworkAccessManager::NextFiles.isEmpty());
+}
+
+TEST_CASE("A source that never answers a Discover round rests instead of stalling every round", "[library][home][discovery]")
+{
+	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = jsonDanbooru(profile.data());
+	seedTagBackground(profile.data(), site->url());
+	saveRated(profile.data(), 801, QString(32, '8'), "forest", true);
+	// The only request is refused and waits 5 s before asking again: longer than this round is willing to wait.
+	CustomNetworkAccessManager::NextFiles.enqueue("429");
+
+	LibraryRecommendations recommendations(profile.data());
+	DiscoveryFeed feed(profile.data(), &recommendations);
+	DiscoveryFeed::Timing timing;
+	timing.round = 400;
+	feed.setTiming(timing);
+	QStringList statuses;
+	QObject::connect(&feed, &DiscoveryFeed::statusChanged, &feed, [&statuses](const QString &status) { statuses.append(status); });
+	int shown = 0;
+	QObject::connect(&feed, &DiscoveryFeed::itemsReady, &feed, [&shown](const QList<DiscoveryItem> &items) { shown += int(items.size()); });
+	feed.fetchMore();
+	REQUIRE(QTest::qWaitFor([&feed]() { return !feed.isBusy(); }, 5000));
+	REQUIRE(statuses.last().contains("did not respond"));
+	// The source rests: asking again spends no request on it.
+	feed.fetchMore();
+	REQUIRE_FALSE(feed.isBusy());
+	REQUIRE(statuses.last().contains("asks again in a few minutes"));
+	REQUIRE(CustomNetworkAccessManager::NextFiles.isEmpty());
+
+	// Refresh asks now, and the page that was never shown is asked again rather than skipped.
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "posts.json", {post(901, QString(32, '1'), "forest river"), post(902, QString(32, '2'), "forest lake")}));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "a.png", Qt::red));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "b.png", Qt::blue));
+	feed.setTiming({}); // The request first waits out the site's 5 s rate limit.
+	feed.restart();
+	feed.fetchMore();
+	REQUIRE(QTest::qWaitFor([&shown]() { return shown == 2; }, 12000));
 }
 
 TEST_CASE("Restoring tabs keeps the chosen sources, and ticking a source remembers it", "[library][home][session]")
