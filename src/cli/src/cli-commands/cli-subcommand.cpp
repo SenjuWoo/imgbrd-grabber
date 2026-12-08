@@ -33,7 +33,6 @@ int CliSubcommand::execute()
 		return ret;
 	}
 
-	// If we're here, that means that no command was passed
-	m_parser.showHelp();
-	return 0;
+	// If we're here, no command was passed (help, success) or the one passed does not exist (failure)
+	m_parser.showHelp(m_parser.positionalArguments().isEmpty() ? 0 : 1);
 }
