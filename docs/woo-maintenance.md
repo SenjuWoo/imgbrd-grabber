@@ -24,8 +24,11 @@ they apply only when a profile's settings.ini is missing or empty.
    `scripts/update-install.ps1 -Package <zip or folder> -Install <app folder>` does this for a
    portable install: it refuses to run while Grabber is open, copies the personal files to
    `<app folder> Backups/update-<time>` (never inside the app folder; cache, logs and the AI model
-   are not copied), replaces program files, checks that the new CLI starts, proves every personal
-   file is byte-identical, and rolls back otherwise. It keeps the three newest backups.
+   are not copied, nor is the AI key), replaces program files, checks that the new CLI starts, proves every
+   personal file is byte-identical, and rolls back otherwise. It keeps the three newest backups. Shipped files a
+   user may edit (themes, web-service icons, `words.txt`, `sites/*/sites.txt`) are replaced only when their hash
+   still matches the previous `package-manifest.json`; an edited one is kept, and an edited `sites.txt` gets the
+   new shipped hosts merged in after the user's own.
    `scripts/test-update-install.ps1 -Package <zip>` exercises all of that on a throwaway install.
 5. Keep the app, this checkout and one compact profile backup. Remove obsolete
    app copies, cached archives and generated packaging/coverage folders only after
@@ -172,6 +175,34 @@ Every other source had answered within 0.1 to 3.6 s. In the longest session the 
 - Left as they are, with the reason: `saveLocalImage` scans the table with `LIKE` per imported file (needs a
   schema change); ZIP extraction has no total-size cap (entry sizes and CRCs are checked); story replies are
   read without a size cap; the story picture is decoded on the GUI thread.
+
+## 7.23.0 audit
+
+A full pass over the fork's own code (lib, GUI, CLI, site models, scripts, CI) against the app's logs.
+
+- `Page`: the 7.22 rule "an empty answer from a readable API falls back to the next API" is gone. The logs held
+  67 such double-checks in 21 sessions (e621 Json to Html 53, Danbooru 6, Gelbooru Html to Json 8) and none
+  found a picture; each cost a request and rate-limit budget. `Outcome` is `Pending, Images, Empty, Failed`;
+  only an unreadable API falls back. Staying on the last working API across reloads matches upstream.
+- Discover (`discovery-feed.cpp`): hidden records keep the tag preferences their dismissal changed (`tuned`),
+  and `restore()` reverts the ones still at Never/Less and removes the `md5:` alias from the seen set; Never
+  mode copies the timed history into the permanent set without clearing it; `Page::httpsRedirect` is no longer
+  wired as a failure; `m_unsampleable` holds expiry times (30 min); a round finishes only with no preview group
+  pending; every non-Done end re-asks unfinished candidates; a late round that ends empty is silent.
+- `ImageGridModel::update()` refreshes every field of a row in place. `ThumbnailLoader` sets a scaled decode
+  size covering twice the tile in either EXIF orientation; the grid delegate crops the source rect first.
+- AI stories: `StorySubject` is what a story is written from, built from an `Image` or a `LibraryEntry` (an
+  import without a source has no `Image`). Stories are keyed by the Library entry; the dialog falls back to the
+  pre-7.23 source key when reading. Replies over 4 MB and model lists over 32 MB are aborted.
+- CLI: `parseAndRunCliArgs` catches the exception `Logger` throws on the first error (exit 2; it used to end as
+  0xC0000409); help after a missing argument or unknown subcommand exits 1; `usesCommandParser()` only routes a
+  leading `source` / `source-registry`; `Logger::setConsoleStderrOnly()` keeps `-j` output parseable.
+- Qt 6.12.1: aqtinstall master `4c759852` (after PR 1048) resolves 6.12 WebEngine; release 3.3.0 does not.
+  CI pins that commit; move to the next aqtinstall release once it ships.
+- Measured and left as they are: the Library's visual index cap, the `LIKE` search and the pairwise duplicate
+  check are well inside their limits on a real 719-picture Library (no AI index built, 1.85 MB metadata).
+- Test time: lib-tests 170 s to about 120 s (mocked PackLoader pages no longer wait the 1 s page spacing; the
+  shared rate-limit test waits 1 s instead of 5 s backoffs).
 
 ## 7.22.6 audit
 
