@@ -1,4 +1,5 @@
 #include "viewer/library-batch-source-dialog.h"
+#include <algorithm>
 #include <utility>
 #include <QDialogButtonBox>
 #include <QFileInfo>
@@ -144,8 +145,11 @@ void LibraryBatchSourceDialog::stop()
 void LibraryBatchSourceDialog::nextJob()
 {
 	if (!m_running) { return; }
-	// Pictures linked since the dialog opened (here or elsewhere) are not asked again.
-	while (++m_job < m_jobs.size() && !m_store->entry(m_jobs[m_job].key).image.value("website").toString().isEmpty()) {}
+	// Pictures linked since the dialog opened (here or elsewhere), or already matched in this run, are not asked again.
+	const auto matched = [this](const QString &key) {
+		return std::any_of(m_matches.cbegin(), m_matches.cend(), [&key](const Match &match) { return match.key == key; });
+	};
+	while (++m_job < m_jobs.size() && (matched(m_jobs[m_job].key) || !m_store->entry(m_jobs[m_job].key).image.value("website").toString().isEmpty())) {}
 	if (m_job >= m_jobs.size()) {
 		stop();
 		m_progress->setValue(m_progress->maximum());

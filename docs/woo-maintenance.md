@@ -199,8 +199,15 @@ A full pass over the fork's own code (lib, GUI, CLI, site models, scripts, CI) a
   leading `source` / `source-registry`; `Logger::setConsoleStderrOnly()` keeps `-j` output parseable.
 - Qt 6.12.1: aqtinstall master `4c759852` (after PR 1048) resolves 6.12 WebEngine; release 3.3.0 does not.
   CI pins that commit; move to the next aqtinstall release once it ships.
-- Measured and left as they are: the Library's visual index cap, the `LIKE` search and the pairwise duplicate
-  check are well inside their limits on a real 719-picture Library (no AI index built, 1.85 MB metadata).
+- Smart visual matching, measured on a copy of a real 719-picture Library (97 MB of previews, Release build,
+  hidden test `[perf]` with `GRABBER_PERF_PROFILE`): every `imageChanged("")` (each source link, collection
+  removal, restore) read and SHA-256 hashed every preview on the GUI thread, 0.85 s each; opening the Home tab
+  took 0.9 s the same way. `LibraryRecommendations` now keeps each digest with the preview revision
+  (`updated_at|length`; every thumbnail write sets `updated_at`) and saves the revision in
+  `recommendations/index.json`: 0.06 s per change (the SQLite scan is the floor), 0.11 s to open. Indexing hands
+  only keys and previews to its worker (`LibraryStore::thumbnails()`).
+- Measured and left as they are: the visual index size cap, the `LIKE` md5 search (one per import) and the
+  pairwise duplicate check are not hot at this size.
 - Test time: lib-tests 170 s to about 120 s (mocked PackLoader pages no longer wait the 1 s page spacing; the
   shared rate-limit test waits 1 s instead of 5 s backoffs).
 

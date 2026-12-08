@@ -64,13 +64,16 @@ void Logger::setLogLevel(LogLevel level)
 }
 
 /**
- * Sets the minimum log level for which messages will also be printed to the console.
+ * Sends console lines to stderr only, so stdout carries nothing but machine-readable output (--json).
  */
 void Logger::setConsoleStderrOnly(bool stderrOnly)
 {
 	m_consoleStderrOnly = stderrOnly;
 }
 
+/**
+ * Sets the minimum log level for which messages will also be printed to the console.
+ */
 void Logger::setConsoleOutputLevel(LogLevel level)
 {
 	m_consoleOutputLevel = level;
