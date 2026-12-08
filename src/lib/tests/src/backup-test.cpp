@@ -500,3 +500,26 @@ TEST_CASE("Library restores a damaged catalog while preserving its exact bytes",
 	REQUIRE(backups.size() == 1);
 	QFile saved(directory.filePath(backups.first())); REQUIRE(saved.open(QIODevice::ReadOnly)); REQUIRE(saved.readAll() == "precious damaged catalog");
 }
+
+TEST_CASE("A damaged Library does not stop the rest of the profile from being backed up", "[library][backup]")
+{
+	QTemporaryDir directory;
+	REQUIRE(safeWriteFile(directory.filePath("library.sqlite"), "precious damaged catalog"));
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	REQUIRE_FALSE(profile->library()->isReady());
+	profile->getSettings()->setValue("foo", "bar");
+	profile->getSettings()->sync();
+
+	QTemporaryDir output;
+	const QString zipFile = output.filePath("backup.zip");
+	REQUIRE(saveBackup(profile.data(), zipFile));
+	const QString unpacked = output.filePath("unpacked");
+	REQUIRE(QDir().mkpath(unpacked));
+	REQUIRE(unzipFile(zipFile, unpacked));
+	REQUIRE(QFile::exists(unpacked + "/settings.ini"));
+	REQUIRE_FALSE(QFile::exists(unpacked + "/library.sqlite"));
+	// The damaged catalog itself is left exactly as it was.
+	QFile catalog(directory.filePath("library.sqlite"));
+	REQUIRE(catalog.open(QIODevice::ReadOnly));
+	REQUIRE(catalog.readAll() == "precious damaged catalog");
+}

@@ -833,6 +833,33 @@ QList<QStringList> LibraryStore::duplicateGroups()
 	return result;
 }
 
+// What an imported file brought along (its tags, source addresses, evidence) stays with whichever row keeps
+// the picture when two rows become one.
+QJsonObject LibraryStore::foldLocalImport(QJsonObject local, const QJsonObject &other)
+{
+	if (local.isEmpty()) {
+		return other;
+	}
+	if (other.isEmpty()) {
+		return local;
+	}
+	for (const QString &field : {QStringLiteral("evidence"), QStringLiteral("source_urls"), QStringLiteral("tags")}) {
+		QJsonArray values = local.value(field).toArray();
+		for (const auto &value : other.value(field).toArray()) {
+			if (!values.contains(value)) {
+				values.append(value);
+			}
+		}
+		local.insert(field, values);
+	}
+	for (auto it = other.constBegin(); it != other.constEnd(); ++it) {
+		if (!local.contains(it.key())) {
+			local.insert(it.key(), it.value());
+		}
+	}
+	return local;
+}
+
 bool LibraryStore::mergeImages(const QString &into, const QString &from)
 {
 	if (!m_ready || into == from || !contains(into) || !contains(from)) {
@@ -843,7 +870,16 @@ bool LibraryStore::mergeImages(const QString &into, const QString &from)
 		m_error = m_database.lastError().text(); return false;
 	}
 	// The removed picture's source keeps pointing at the one kept, so it is never saved again as new.
-	const bool ok = mergeRows(into, from)
+	QJsonObject metadata = entry(into).image;
+	const QJsonObject kept = metadata.value("local_import").toObject();
+	const QJsonObject local = foldLocalImport(kept, entry(from).image.value("local_import").toObject());
+	bool ok = true;
+	if (local != kept) {
+		metadata.insert("local_import", local);
+		ok = execute("UPDATE images SET metadata=?,updated_at=? WHERE key=?",
+			{QString::fromUtf8(QJsonDocument(metadata).toJson(QJsonDocument::Compact)), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs), into});
+	}
+	ok = ok && mergeRows(into, from)
 		&& execute("INSERT INTO source_links(source_key,image_key) VALUES(?,?) ON CONFLICT(source_key) DO UPDATE SET image_key=excluded.image_key", { from, into });
 	if (!ok || !m_database.commit()) {
 		if (ok) {
@@ -1044,26 +1080,8 @@ bool LibraryStore::linkSource(const QString &key, const Image &image, const QStr
 	QJsonObject metadata;
 	image.write(metadata);
 	QJsonObject local = target.image.value("local_import").toObject();
-	const QJsonObject otherLocal = entry(other).image.value("local_import").toObject();
-	if (local.isEmpty()) {
-		local = otherLocal;
-	} else if (!otherLocal.isEmpty() && other != key) {
-		QJsonArray evidenceItems = local.value("evidence").toArray();
-		for (const auto &item : otherLocal.value("evidence").toArray()) {
-			if (!evidenceItems.contains(item)) {
-				evidenceItems.append(item);
-			}
-		}
-		local.insert("evidence", evidenceItems);
-		for (const QString &field : {QString("source_urls"), QString("tags")}) {
-			QJsonArray values = local.value(field).toArray();
-			for (const auto &value : otherLocal.value(field).toArray()) {
-				if (!values.contains(value)) {
-					values.append(value);
-				}
-			}
-			local.insert(field, values);
-		}
+	if (other != key) {
+		local = foldLocalImport(local, entry(other).image.value("local_import").toObject());
 	}
 	if (!local.isEmpty()) {
 		metadata.insert("local_import", local);

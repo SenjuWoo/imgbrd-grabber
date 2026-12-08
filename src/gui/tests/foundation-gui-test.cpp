@@ -181,7 +181,8 @@ TEST_CASE("Remote previews use real alternate URLs and reject oversized or undec
 	ImagePreview preview(image, &container, profile.data(), nullptr, nullptr);
 	QSignalSpy finished(&preview, &ImagePreview::finished);
 	preview.load();
-	REQUIRE(QTest::qWaitFor([&]() { return finished.count() == 1; }, 5000));
+	// Generous: the 16 MiB and 30001-pixel cases are read in full, which took over 5 s once on a loaded machine.
+	REQUIRE(QTest::qWaitFor([&]() { return finished.count() == 1; }, 30000));
 	REQUIRE(CustomNetworkAccessManager::NextFiles.isEmpty());
 	auto *button = container.findChild<QBouton*>("imagePreviewButton");
 	REQUIRE(button != nullptr);

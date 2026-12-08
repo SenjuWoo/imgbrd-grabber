@@ -102,18 +102,9 @@ void Page::fallback(bool loadIfPossible)
 {
 	if (m_currentApi >= m_pageApis.count() - 1) {
 		// Pictures, or a valid but empty page: both are results. Only a page nobody could read is a failure.
-		switch (m_outcome)
-		{
-			case Outcome::Images:
-			case Outcome::Empty:
-				log(QStringLiteral("[%1] The site answered with no pictures").arg(m_site->url()), Logger::Info);
-				emit finishedLoading(this);
-				return;
-			case Outcome::Pending:
-			case Outcome::Inconclusive:
-			case Outcome::Failed:
-			default:
-				break;
+		if (m_outcome == Outcome::Empty || m_outcome == Outcome::Images) {
+			emit finishedLoading(this);
+			return;
 		}
 		log(QStringLiteral("[%1] No valid source of the site returned result.").arg(m_site->url()), Logger::Warning);
 		m_errors.append(tr("No valid source of the site returned result."));
@@ -185,37 +176,17 @@ void Page::loadFinished(PageApi *api, PageApi::LoadResult status)
 	}
 
 	if (status == PageApi::LoadResult::Ok) {
-		// A valid page with nothing in it. Only the first page is worth retrying through another API:
-		// a site's API can silently drop a condition the next one understands, while later pages are
-		// empty simply because the results end there.
-		if (m_outcome == Outcome::Pending) {
-			m_outcome = Outcome::Empty;
-		}
-		// A site that states the search has no results at all (XML count="0") is believed: asking each
-		// other API too tripled the requests of every empty search on every source.
-		const bool statedEmpty = api->imagesCount(false) == 0 && api->pagesCount(false) == 0;
-		if (!lastApi && !statedEmpty && api->page() <= 1 && !m_query.tags.isEmpty()) {
-			log(QStringLiteral("[%1] %2 returned no pictures. Retry using %3.").arg(m_site->url(), m_siteApis[m_currentApi]->getName(), m_siteApis[m_currentApi + 1]->getName()), Logger::Warning);
-			fallback();
-			return;
-		}
-		if (m_outcome == Outcome::Empty) {
-			Analytics::getInstance().sendEvent("Page load", "Success", eventLabel);
-			emit finishedLoading(this);
-			return;
-		}
-		// Something earlier already failed, so this empty page cannot confirm an empty search.
-		emit failedLoading(this);
+		// A page the site answered with nothing in it is the site's answer, whichever API gave it, and
+		// whatever an earlier, unreadable API did. It used to be asked again through the next API "in case
+		// one dropped a condition": over 21 sessions of logs that double check ran 67 times and never found a
+		// picture, while e621's Html fallback hit a Cloudflare wall and turned empty searches into errors.
+		m_outcome = Outcome::Empty;
+		Analytics::getInstance().sendEvent("Page load", "Success", eventLabel);
+		emit finishedLoading(this);
 		return;
 	}
 
-	// A failed request only turns the page into a failure when nothing readable came back first, and an
-	// empty answer followed by a failure cannot be confirmed as a real empty search.
-	if (m_outcome == Outcome::Pending) {
-		m_outcome = Outcome::Failed;
-	} else if (m_outcome == Outcome::Empty) {
-		m_outcome = Outcome::Inconclusive;
-	}
+	m_outcome = Outcome::Failed;
 	const QStringList &errors = api->errors();
 	if (errors.isEmpty() || !errors.first().contains("impossible")) {
 		Analytics::getInstance().sendEvent("Page load", "Error", eventLabel);

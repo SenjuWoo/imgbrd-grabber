@@ -85,15 +85,12 @@ class Page : public QObject
 		// When the first rate limit of this page was seen; zero until then.
 		qint64 m_rateLimitDeadline = 0;
 		// What the site's APIs have answered so far: pictures, a valid but empty page, or nothing at all.
-		// An empty answer is a result of its own, and must never hide a real failure behind it.
+		// An API that could be read decides the page; only APIs that could not be read fall back.
 		enum class Outcome
 		{
 			Pending,
 			Images,
 			Empty,
-			// An empty page, then a failing fallback: the site answered nothing readable, so "no results"
-			// cannot be claimed.
-			Inconclusive,
 			Failed,
 		};
 		Outcome m_outcome = Outcome::Pending;
