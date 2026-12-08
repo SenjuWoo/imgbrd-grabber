@@ -1,6 +1,7 @@
 #include <QColor>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -109,6 +110,22 @@ TEST_CASE("Local AI cache accepts only current model provenance and valid thumbn
 	}
 	SECTION("A different thumbnail is rejected")
 	{
+		record["thumbnail"] = QString(64, '0');
+	}
+	SECTION("A saved revision of the current preview is reused")
+	{
+		record["revision"] = profile->library()->thumbnailRevisions().value(key);
+		REQUIRE_FALSE(record["revision"].toString().isEmpty());
+		expected = 1;
+	}
+	SECTION("A stale revision is checked against the current preview")
+	{
+		record["revision"] = "2000-01-01T00:00:00.000Z|1";
+		expected = 1;
+	}
+	SECTION("A stale revision of a different preview is rejected")
+	{
+		record["revision"] = "2000-01-01T00:00:00.000Z|1";
 		record["thumbnail"] = QString(64, '0');
 	}
 	SECTION("A short vector is rejected")
@@ -416,13 +433,24 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 	REQUIRE(completed.indexed == 24 - partial.indexed);
 	REQUIRE(completed.reused == partial.indexed);
 	REQUIRE(completed.vectors.size() == 24);
+	{
+		// Saved digests carry the preview revision they were taken at, so the next start skips rehashing.
+		QFile cache(LibraryRecommendations::cachePath(directory.path()));
+		REQUIRE(cache.open(QIODevice::ReadOnly));
+		const auto saved = QJsonDocument::fromJson(cache.readAll()).object()["entries"].toObject();
+		const auto revisions = profile->library()->thumbnailRevisions();
+		REQUIRE(saved.size() == 24);
+		for (auto it = saved.constBegin(); it != saved.constEnd(); ++it) {
+			REQUIRE(it.value().toObject()["revision"].toString() == revisions.value(it.key()));
+		}
+	}
 	const auto reused = run(service);
 	REQUIRE_FALSE(reused.cancelled);
 	REQUIRE(reused.indexed == 0);
 	REQUIRE(reused.reused == 24);
 	REQUIRE(reused.vectors == completed.vectors);
 	REQUIRE(fileBytes(directory.filePath("library.sqlite")) == catalog);
-	REQUIRE(profile->library()->entry(firstKey).liked);
+	REQUIRE_FALSE(profile->library()->entry(firstKey).liked); // A favorite replaces a like (one rating per picture).
 	REQUIRE(profile->library()->entry(firstKey).favorite);
 	REQUIRE(profile->library()->entry(firstKey).notes == "Preserve runtime-test preferences");
 	REQUIRE(fileSha(model) == LibraryImageEncoder::modelSha256());
@@ -477,4 +505,30 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 		REQUIRE(downloadService.indexedCount() == 3);
 		REQUIRE(fileBytes(downloadDirectory.filePath("library.sqlite")) == downloadCatalog);
 	}
+}
+
+// Manual measurement on a copy of a real profile: GRABBER_PERF_PROFILE=<folder with library.sqlite and recommendations/>.
+TEST_CASE("LibraryRecommendations cost on a real profile copy", "[.][perf]")
+{
+	const QString directory = qEnvironmentVariable("GRABBER_PERF_PROFILE");
+	if (directory.isEmpty()) {
+		return;
+	}
+	Profile profile(directory);
+	QElapsedTimer timer;
+	timer.start();
+	const auto entries = profile.library()->entries();
+	qint64 bytes = 0;
+	for (const auto &entry : entries) {
+		bytes += entry.thumbnail.size();
+	}
+	WARN("entries(): " << entries.size() << " rows, " << bytes / 1024 << " KiB thumbnails, " << timer.restart() << " ms");
+	LibraryRecommendations recommendations(&profile);
+	WARN("constructor (loadCache): " << recommendations.indexedCount() << " vectors, " << timer.restart() << " ms");
+	emit profile.library()->imageChanged(QString());
+	WARN("invalidate(all): " << timer.restart() << " ms");
+	emit profile.library()->imageChanged(entries.isEmpty() ? QString() : entries.first().key);
+	WARN("invalidate(one): " << timer.restart() << " ms");
+	const auto result = recommendations.recommendations();
+	WARN("recommendations(): " << timer.restart() << " ms");
 }

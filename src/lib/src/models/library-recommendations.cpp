@@ -45,7 +45,7 @@ namespace {
 		return QString("recommendations/hidden/%1").arg(scope);
 	}
 
-	QString saveCache(const QString &path, const QHash<QString, QVector<float>> &vectors, const QHash<QString, QString> &fingerprints)
+	QString saveCache(const QString &path, const QHash<QString, QVector<float>> &vectors, const QHash<QString, QString> &fingerprints, const QHash<QString, QPair<QString, QString>> &digests)
 	{
 		QJsonObject records;
 		for (auto it = vectors.constBegin(); it != vectors.constEnd(); ++it) {
@@ -56,7 +56,13 @@ namespace {
 			for (float value : it.value()) {
 				vector.append(double(value));
 			}
-			records.insert(it.key(), QJsonObject {{"thumbnail", fingerprints.value(it.key())}, {"vector", vector}});
+			QJsonObject record {{"thumbnail", fingerprints.value(it.key())}, {"vector", vector}};
+			// The revision lets the next start trust this digest without reading and hashing the preview again.
+			const auto digest = digests.value(it.key());
+			if (!digest.first.isEmpty() && digest.second == fingerprints.value(it.key())) {
+				record.insert("revision", digest.first);
+			}
+			records.insert(it.key(), record);
 		}
 		const QJsonObject root {{"version", 1}, {"model", LibraryImageEncoder::modelId()}, {"model_sha256", LibraryImageEncoder::modelSha256()}, {"entries", records}};
 		const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
@@ -113,7 +119,7 @@ void LibraryRecommendations::finishIndexing(bool notify)
 	invalidate(QString());
 	m_reindex->stop();
 	if (result.error.isEmpty()) {
-		result.error = saveCache(cachePath(m_profile->getPath()), m_vectors, m_fingerprints);
+		result.error = saveCache(cachePath(m_profile->getPath()), m_vectors, m_fingerprints, m_digests);
 	}
 	if (!result.error.isEmpty()) {
 		m_status = result.error;
@@ -169,13 +175,18 @@ void LibraryRecommendations::loadCache()
 		return;
 	}
 	const auto records = root["entries"].toObject();
-	for (const auto &entry : m_profile->library()->entries()) {
-		if (entry.thumbnail.isEmpty()) {
-			continue;
+	for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
+		const auto record = it.value().toObject();
+		const QString revision = record["revision"].toString();
+		if (!revision.isEmpty()) {
+			m_digests.insert(it.key(), { revision, record["thumbnail"].toString() });
 		}
-		const auto record = records[entry.key].toObject();
+	}
+	const auto digests = thumbnailDigests();
+	for (auto it = digests.constBegin(); it != digests.constEnd(); ++it) {
+		const auto record = records[it.key()].toObject();
 		const auto digest = record["thumbnail"].toString();
-		if (digest != fingerprint(entry.thumbnail)) {
+		if (digest != it.value()) {
 			continue;
 		}
 		const auto array = record["vector"].toArray();
@@ -190,22 +201,39 @@ void LibraryRecommendations::loadCache()
 			vector.append(float(value.toDouble()));
 		}
 		if (numeric && validVector(vector)) {
-			m_vectors.insert(entry.key, vector);
-			m_fingerprints.insert(entry.key, digest);
+			m_vectors.insert(it.key(), vector);
+			m_fingerprints.insert(it.key(), digest);
 		}
 	}
+}
+
+QHash<QString, QString> LibraryRecommendations::thumbnailDigests()
+{
+	auto *store = m_profile->library();
+	const auto revisions = store->thumbnailRevisions();
+	QHash<QString, QPair<QString, QString>> digests;
+	QHash<QString, QString> result;
+	digests.reserve(revisions.size());
+	result.reserve(revisions.size());
+	for (auto it = revisions.constBegin(); it != revisions.constEnd(); ++it) {
+		auto known = m_digests.value(it.key());
+		if (known.first != it.value() || known.second.isEmpty()) {
+			known = { it.value(), fingerprint(store->thumbnail(it.key())) };
+		}
+		digests.insert(it.key(), known);
+		result.insert(it.key(), known.second);
+	}
+	m_digests = digests;
+	return result;
 }
 
 void LibraryRecommendations::invalidate(const QString &key)
 {
 	bool needsIndex = false;
 	if (key.isEmpty()) {
-		QHash<QString, QString> current;
-		for (const auto &entry : m_profile->library()->entries()) {
-			if (!entry.thumbnail.isEmpty()) {
-				current.insert(entry.key, fingerprint(entry.thumbnail));
-				needsIndex = needsIndex || !m_vectors.contains(entry.key) || current.value(entry.key) != m_fingerprints.value(entry.key);
-			}
+		const auto current = thumbnailDigests();
+		for (auto it = current.constBegin(); it != current.constEnd(); ++it) {
+			needsIndex = needsIndex || !m_vectors.contains(it.key()) || it.value() != m_fingerprints.value(it.key());
 		}
 		for (const auto &cachedKey : m_vectors.keys()) {
 			if (current.value(cachedKey) != m_fingerprints.value(cachedKey)) {
@@ -213,6 +241,8 @@ void LibraryRecommendations::invalidate(const QString &key)
 			}
 		}
 	} else {
+		// A write in the same millisecond with a preview of the same size keeps its revision: hash this one again.
+		m_digests.remove(key);
 		const auto entry = m_profile->library()->entry(key);
 		needsIndex = !entry.thumbnail.isEmpty() && (!m_vectors.contains(key) || fingerprint(entry.thumbnail) != m_fingerprints.value(key));
 		if (entry.key.isEmpty() || fingerprint(entry.thumbnail) != m_fingerprints.value(key)) {
@@ -230,10 +260,12 @@ void LibraryRecommendations::invalidate(const QString &key)
 LibraryRecommendationResult LibraryRecommendations::recommendations(qint64 scope, const QDate &day, int limit, quint64 rotation)
 {
 	const auto candidates = m_profile->library()->entries();
+	const auto digests = thumbnailDigests();
 	QHash<QString, QVector<float>> currentVectors;
-	for (const auto &entry : candidates) {
-		if (m_vectors.contains(entry.key) && !entry.thumbnail.isEmpty() && fingerprint(entry.thumbnail) == m_fingerprints.value(entry.key)) {
-			currentVectors.insert(entry.key, m_vectors.value(entry.key));
+	for (auto it = m_vectors.constBegin(); it != m_vectors.constEnd(); ++it) {
+		const QString digest = digests.value(it.key());
+		if (!digest.isEmpty() && digest == m_fingerprints.value(it.key())) {
+			currentVectors.insert(it.key(), it.value());
 		}
 	}
 	const auto seeds = scope > 0 ? m_profile->library()->entries(scope) : candidates;
@@ -250,7 +282,8 @@ void LibraryRecommendations::startIndexing()
 		m_status = m_profile->library()->lastError(); emit changed();
 		LibraryIndexResult result; result.error = m_status; emit indexFinished(result); return;
 	}
-	const auto entries = m_profile->library()->entries();
+	// Only keys and previews go to the worker; metadata of every picture is not needed to index.
+	const auto entries = m_profile->library()->thumbnails();
 	const auto directory = m_profile->getPath();
 	m_cancel = std::make_shared<std::atomic_bool>(false);
 	m_dirty = false;
@@ -273,20 +306,21 @@ void LibraryRecommendations::startIndexing()
 			if (cancelFlag->load()) {
 				result.cancelled = true; break;
 			}
-			const auto digest = fingerprint(entry.thumbnail);
-			if (entry.thumbnail.isEmpty()) {
+			const auto &[key, thumbnail] = entry;
+			const auto digest = fingerprint(thumbnail);
+			if (thumbnail.isEmpty()) {
 				++result.skipped;
-			} else if (result.fingerprints.value(entry.key) == digest && validVector(result.vectors.value(entry.key))) {
+			} else if (result.fingerprints.value(key) == digest && validVector(result.vectors.value(key))) {
 				++result.reused;
 			} else {
 				QString error;
-				const auto vector = encoder.encode(entry.thumbnail, &error);
+				const auto vector = encoder.encode(thumbnail, &error);
 				if (validVector(vector)) {
-					result.vectors.insert(entry.key, vector); result.fingerprints.insert(entry.key, digest); ++result.indexed;
+					result.vectors.insert(key, vector); result.fingerprints.insert(key, digest); ++result.indexed;
 				} else {
 					++result.failed;
 					if (result.errors.size() < 5) {
-						result.errors.append(entry.key + ": " + error);
+						result.errors.append(key + ": " + error);
 					}
 				}
 			}

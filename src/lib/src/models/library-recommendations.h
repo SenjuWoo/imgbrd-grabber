@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QDate>
 #include <QHash>
+#include <QPair>
 #include <QVector>
 #include <atomic>
 #include <memory>
@@ -57,9 +58,12 @@ class LibraryRecommendations : public QObject
 		void loadCache();
 		void finishIndexing(bool notify);
 		void invalidate(const QString &key);
+		/** SHA-256 of every non-empty thumbnail; only pictures whose stored revision changed are read and hashed. */
+		QHash<QString, QString> thumbnailDigests();
 		Profile *m_profile;
 		QHash<QString, QVector<float>> m_vectors;
 		QHash<QString, QString> m_fingerprints;
+		QHash<QString, QPair<QString, QString>> m_digests; // key -> (thumbnail revision, SHA-256)
 		QFutureWatcher<LibraryIndexResult> *m_watcher;
 		std::shared_ptr<std::atomic_bool> m_cancel;
 		QNetworkReply *m_reply = nullptr;

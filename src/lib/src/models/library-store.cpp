@@ -407,6 +407,55 @@ QList<LibraryEntry> LibraryStore::ratedEntries(qint64 collection)
 	return result;
 }
 
+QHash<QString, QString> LibraryStore::thumbnailRevisions()
+{
+	QHash<QString, QString> result;
+	if (!m_ready) {
+		return result;
+	}
+	// length() of a BLOB reads its stored size, not the preview bytes.
+	QSqlQuery query(m_database);
+	if (!query.exec("SELECT key,updated_at,length(thumbnail) FROM images WHERE length(thumbnail)>0")) {
+		m_error = query.lastError().text();
+		return result;
+	}
+	while (query.next()) {
+		result.insert(query.value(0).toString(), query.value(1).toString() + '|' + query.value(2).toString());
+	}
+	return result;
+}
+
+QByteArray LibraryStore::thumbnail(const QString &key)
+{
+	if (!m_ready) {
+		return {};
+	}
+	QSqlQuery query(m_database);
+	query.prepare("SELECT thumbnail FROM images WHERE key=?");
+	query.addBindValue(key);
+	if (!query.exec() || !query.next()) {
+		return {};
+	}
+	return query.value(0).toByteArray();
+}
+
+QList<QPair<QString, QByteArray>> LibraryStore::thumbnails()
+{
+	QList<QPair<QString, QByteArray>> result;
+	if (!m_ready) {
+		return result;
+	}
+	QSqlQuery query(m_database);
+	if (!query.exec("SELECT key,thumbnail FROM images ORDER BY saved_at DESC,key")) {
+		m_error = query.lastError().text();
+		return result;
+	}
+	while (query.next()) {
+		result.append({ query.value(0).toString(), query.value(1).toByteArray() });
+	}
+	return result;
+}
+
 LibraryEntry LibraryStore::entry(const QString &key, qint64 collection)
 {
 	LibraryEntry result;
@@ -733,15 +782,8 @@ void LibraryStore::prepareVisualIndex()
 		return;
 	}
 	// SQLite stays on this thread; only thumbnails go to the worker.
-	QList<QPair<QString, QByteArray>> thumbnails;
-	QSqlQuery query(m_database);
-	if (query.exec("SELECT key,thumbnail FROM images WHERE thumbnail IS NOT NULL")) {
-		while (query.next()) {
-			thumbnails.append({ query.value(0).toString(), query.value(1).toByteArray() });
-		}
-	}
 	m_staleFingerprints.clear();
-	m_visualJob = QtConcurrent::run(thumbnailFingerprints, thumbnails);
+	m_visualJob = QtConcurrent::run(thumbnailFingerprints, thumbnails());
 }
 
 void LibraryStore::loadVisualIndex()

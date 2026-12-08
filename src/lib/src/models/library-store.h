@@ -61,6 +61,14 @@ class LibraryStore : public QObject
 		 * slow part of rebuilding it.
 		 */
 		QList<LibraryEntry> ratedEntries(qint64 collection = 0);
+		/**
+		 * Revision of every non-empty thumbnail: its last write time and size. Every thumbnail write also sets
+		 * updated_at, so a derived cache rehashes only pictures whose revision changed instead of every preview.
+		 */
+		QHash<QString, QString> thumbnailRevisions();
+		QByteArray thumbnail(const QString &key);
+		/** Key and thumbnail (empty when none) of every picture, newest first, without metadata. */
+		QList<QPair<QString, QByteArray>> thumbnails();
 		LibraryEntry entry(const QString &key, qint64 collection = 0);
 		bool setLiked(const QString &key, bool liked, qint64 collection = 0);
 		bool setFavorite(const QString &key, bool favorite, qint64 collection = 0);
