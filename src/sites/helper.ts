@@ -402,6 +402,8 @@ Grabber.normalizeOrderTags = (search: string, dialect: "danbooru" | "gelbooru" |
         "random": "sort:random",
     };
 
+    const gelbooruNative = ["rating", "user", "height", "width", "parent", "source"];
+
     for (const part of parts) {
         const lower = part.toLowerCase();
         let val: string | undefined;
@@ -430,6 +432,11 @@ Grabber.normalizeOrderTags = (search: string, dialect: "danbooru" | "gelbooru" |
         }
 
         const key = val.toLowerCase();
+        // Gelbooru sorts by these fields itself; the aliases below only stand in for engines that cannot.
+        if (dialect === "gelbooru" && gelbooruNative.indexOf(key) >= 0) {
+            orderToken = "sort:" + key + ":desc";
+            continue;
+        }
         const resolved = aliases[key] || key;
 
         if (dialect === "gelbooru") {
@@ -459,7 +466,7 @@ Grabber.normalizeOrderTags = (search: string, dialect: "danbooru" | "gelbooru" |
  * Drop booru-only meta tokens that free-text engines (Reddit/Twitter/DA) misread.
  * Keeps order/sort tokens optionally via keepOrder.
  */
-Grabber.stripBooruMetaTags = (search: string, opts?: { keepOrder?: boolean }): { query: string, order?: string } => {
+Grabber.stripBooruMetaTags = (search: string, opts?: { keepOrder?: boolean, keepUnderscores?: boolean }): { query: string, order?: string } => {
     const meta = /^(rating|width|height|filesize|filetype|status|parent|child|source|date|age|id|md5|pixiv_id|has|is|pool|ordfav|fav|approver|commenter|noter|noteupdater|artcomm|gen|copy|char|meta|limit|page|mpixels|gentags|arttags|chartags|copytags|unlocked|fastfav|sub):/i;
     const parts = search.split(/\s+/).filter((p) => p.length > 0);
     const tags: string[] = [];
@@ -475,8 +482,10 @@ Grabber.stripBooruMetaTags = (search: string, opts?: { keepOrder?: boolean }): {
         if (meta.test(part) || (part.charAt(0) === "-" && meta.test(part.substr(1)))) {
             continue;
         }
-        // natural language for free-text sources
-        tags.push(part.replace(/_/g, " "));
+        // Natural language for free-text sources, except where the underscore is part of a name or a value:
+        // @user_name, #hash_tag and key:value modifiers (user_id:123) would stop meaning anything.
+        const named = part.indexOf(":") >= 0 || part.charAt(0) === "@" || part.charAt(0) === "#";
+        tags.push(named || (opts && opts.keepUnderscores) ? part : part.replace(/_/g, " "));
     }
     return { query: tags.join(" ").trim(), order };
 }

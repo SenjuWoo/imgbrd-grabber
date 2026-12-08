@@ -30,24 +30,12 @@ function parseSearch(search: string): { query: string, order?: number } {
 	const query = stripped.query;
 	let order: number = 0;
 
-	// Also walk residual tokens for order: / sort: that strip left as empty order string only
-	const normalized = Grabber.normalizeOrderTags(search, "raw");
-	for (const tag of (search + " " + normalized).split(/\s+/)) {
-		if (tag.indexOf("order:") === 0 || tag.indexOf("sort:") === 0) {
-			const val = tag.substr(tag.indexOf(":") + 1).toLowerCase();
-			const toInt = parseInt(val, 10);
-			if (!isNaN(toInt)) {
-				order = toInt;
-			} else if (val in orderMap) {
-				order = orderMap[val];
-			} else if (stripped.order && stripped.order in orderMap) {
-				order = orderMap[stripped.order];
-			}
-		}
-	}
-	if (!order && stripped.order) {
+	if (stripped.order) {
 		const key = stripped.order.toLowerCase();
-		if (key in orderMap) {
+		const toInt = parseInt(key, 10);
+		if (!isNaN(toInt)) {
+			order = toInt; // DA's own numeric order ids
+		} else if (key in orderMap) {
 			order = orderMap[key];
 		} else {
 			// map via shared aliases (newest → id_desc → newest on DA)

@@ -12,6 +12,13 @@ describe("Gelbooru (0.2)", () => {
             expect(search(source.apis.json, "tag", 2)).toEqual("/index.php?page=dapi&s=post&q=index&limit=10&pid=1&tags=tag&json=1");
         });
 
+        it("keeps the sort fields Gelbooru supports itself", () => {
+            expect(decodeURIComponent(String(search(source.apis.json, "tag sort:height")))).toContain("tag sort:height:desc");
+            expect(decodeURIComponent(String(search(source.apis.json, "tag order:rating")))).toContain("tag sort:rating:desc");
+            expect(decodeURIComponent(String(search(source.apis.json, "tag sort:width:asc")))).toContain("tag sort:width:asc");
+            expect(decodeURIComponent(String(search(source.apis.json, "tag order:newest")))).toContain("tag sort:id:desc");
+        });
+
         it("reads the real MD5 from the hash field, not from the file name", () => {
             const res = parse(JSON.stringify([{
                 id: 7303945,

@@ -28,8 +28,6 @@ function mapRedditSort(val: string): string {
 		"id": "new",
 		"descending": "new",
 		"desc": "new",
-		"ascending": "new",
-		"asc": "new",
 		"top": "top",
 		"score": "top",
 		"score_desc": "top",
@@ -40,6 +38,11 @@ function mapRedditSort(val: string): string {
 		"relevance": "relevance",
 		"comments": "comments",
 	};
+	// Reddit cannot list oldest first; "new" would be the exact opposite of what was asked.
+	if (["id", "asc", "ascending", "oldest", "old", "id_asc", "date_asc"].indexOf(v) >= 0) {
+		console.warn("Reddit cannot sort oldest first; using its default order");
+		return "";
+	}
 	return sortMap[v] || v;
 }
 
@@ -55,10 +58,10 @@ function parseSearch(search: string): IRedditSearch {
 		} else if (part.indexOf("user:") === 0 || part.indexOf("author:") === 0) {
 			ret.user = part.indexOf("user:") === 0 ? part.substr(5) : part.substr(7);
 		} else if (part.indexOf("sort:") === 0) {
-			ret.sort = mapRedditSort(part.substr(5));
+			ret.sort = mapRedditSort(part.substr(5)) || undefined;
 		} else if (part.indexOf("order:") === 0) {
 			// Multi-site: order:id_desc / order:newest / order:descending → Reddit sort
-			ret.sort = mapRedditSort(part.substr(6));
+			ret.sort = mapRedditSort(part.substr(6)) || undefined;
 		} else if (part.indexOf("since:") === 0) {
 			ret.since = part.substr(6);
 		} else if (part === "raw:true" || part === "raw:1") {
@@ -398,12 +401,16 @@ export const source: ISource = {
 					delete gallery.gallery_count;
 
 					const images: IImage[] = [];
-					const items = child.data.gallery_data && child.data.gallery_data.items;
-					if (!items) {
+					// A crosspost of a gallery carries the gallery on its parent, which the search listed it from.
+					const post = child.data.gallery_data || !child.data.crosspost_parent_list?.[0]
+						? child.data
+						: child.data.crosspost_parent_list[0];
+					const items = post.gallery_data && post.gallery_data.items;
+					if (!items || !post.media_metadata) {
 						return { error: "No gallery items" };
 					}
 					for (const galleryItem of items) {
-						const media = child.data.media_metadata[galleryItem.media_id];
+						const media = post.media_metadata[galleryItem.media_id];
 						const img = JSON.parse(JSON.stringify(gallery));
 
 						if (!media || !("s" in media)) {
