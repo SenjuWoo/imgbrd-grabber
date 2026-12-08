@@ -105,28 +105,22 @@ function parseTwitterSearch(raw: string): {
 	replies: boolean,
 	resultType: "recent" | "popular" | "mixed",
 } {
-	// Drop booru meta before parseSearchQuery so "rating:safe user stuff" doesn't become username
-	const stripped = Grabber.stripBooruMetaTags(raw, { keepOrder: true });
-	const orderRaw = stripped.order || "";
-	const cleaned = Grabber.normalizeOrderTags(
-		(stripped.query + (orderRaw ? " order:" + orderRaw : "")).trim(),
-		"raw",
-	);
+	// Drop booru meta before parseSearchQuery so "rating:safe user stuff" doesn't become username.
+	// Screen names keep their underscores: "some_user" is one account, not the words "some user".
+	const stripped = Grabber.stripBooruMetaTags(raw, { keepOrder: true, keepUnderscores: true });
 
-	// Pull order / sort into result_type for search API
+	// order: / sort: become the search API's result_type; newest / recent / desc / id_desc / date → recent.
 	let resultType: "recent" | "popular" | "mixed" = "recent";
-	const tokens = cleaned.split(/\s+/).filter((t: string) => t.length > 0);
+	if (stripped.order) {
+		const v = stripped.order;
+		resultType = v === "mixed"
+			? "mixed"
+			: (v === "popular" || v === "score" || v === "best" || v === "rank" || v === "top" ? "popular" : "recent");
+	}
+	const tokens = stripped.query.split(/\s+/).filter((t: string) => t.length > 0);
 	const kept: string[] = [];
 	for (const t of tokens) {
 		const lower = t.toLowerCase();
-		if (lower.indexOf("order:") === 0 || lower.indexOf("sort:") === 0) {
-			const v = t.substr(t.indexOf(":") + 1).toLowerCase();
-			// newest / recent / desc / id_desc / date → recent
-			resultType = v === "mixed"
-				? "mixed"
-				: (v === "popular" || v === "score" || v === "best" || v === "rank" ? "popular" : "recent");
-			continue;
-		}
 		if (lower.indexOf("result:") === 0) {
 			const v = t.substr(7).toLowerCase();
 			if (v === "popular" || v === "mixed" || v === "recent") {

@@ -211,7 +211,8 @@ export const source: ISource = {
             search: {
                 url: (query: ISearchQuery, opts: IUrlOptions): string | IError => {
                     const page: number = query.page - 1;
-                    const search: string = query.search.replace(/(^| )order:/gi, "$1sort:");
+                    // Same order handling as the XML and HTML APIs: order:newest is sort:id:desc, not sort:newest.
+                    const search: string = Grabber.normalizeOrderTags(query.search, "gelbooru");
                     const fav = search.match(/(?:^| )fav:(\d+)(?:$| )/);
                     if (fav) {
                         return { error: "JSON API cannot search favorites" };

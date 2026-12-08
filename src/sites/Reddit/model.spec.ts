@@ -32,4 +32,25 @@ describe("Reddit source", () => {
         const result = api.search.parse(JSON.stringify({kind: "Listing", data: {children: [child]}}), 200) as IParsedSearch;
         expect(result.images[0].file_url).toBe(post.data.url);
     });
+
+    it("never turns an oldest-first request into newest first", () => {
+        expect(search(api, "subreddit:EarthPorn order:oldest")).not.toContain("/new.json");
+        expect(search(api, "subreddit:EarthPorn sort:asc")).not.toContain("/new.json");
+        expect(search(api, "subreddit:EarthPorn order:newest")).toContain("/r/EarthPorn/new.json?");
+    });
+
+    it("opens a crossposted gallery from its parent", () => {
+        const parent = {
+            id: "parent1", title: "Album", is_gallery: true, url: "https://www.reddit.com/gallery/parent1",
+            gallery_data: {items: [{media_id: "m1"}, {media_id: "m2"}]},
+            media_metadata: {
+                m1: {s: {u: "https://i.redd.it/one.jpg", x: 800, y: 600}},
+                m2: {s: {u: "https://i.redd.it/two.jpg", x: 640, y: 480}},
+            },
+        };
+        const child = {kind: "t3", data: {id: "child1", title: "Album", url: "https://www.reddit.com/r/demo/comments/child1", crosspost_parent_list: [parent]}};
+        const result = api.gallery!.parse(JSON.stringify([{kind: "Listing", data: {children: [child]}}]), 200) as IParsedGallery;
+        expect(result).not.toHaveProperty("error");
+        expect(result.images.map((i) => i.file_url)).toEqual(["https://i.redd.it/one.jpg", "https://i.redd.it/two.jpg"]);
+    });
 });

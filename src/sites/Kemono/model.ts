@@ -14,6 +14,24 @@ const map = {
 
 // A post has a main "file" plus a list of "attachments", any of which can be
 // missing or overlap. Returns the de-duplicated list of all files of a post.
+/** Kemono answers failures with {"error": "..."} and its DDoS guard with an HTML page: both are errors, not an empty page. */
+function parseJson(src: string): any {
+    let data: any;
+    try {
+        data = JSON.parse(src);
+    } catch (e) {
+        return { error: "Kemono did not answer with JSON (blocked or under maintenance)" };
+    }
+    if (data && !Array.isArray(data) && typeof data["error"] === "string") {
+        return { error: data["error"] };
+    }
+    return data;
+}
+
+function isError(data: any): data is IError {
+    return !!data && !Array.isArray(data) && typeof data["error"] === "string";
+}
+
 function listFiles(data: any): any[] {
     const files: any[] = [];
     const seen: { [path: string]: boolean } = {};
@@ -97,7 +115,10 @@ export const source: ISource = {
                     return { url, headers: kemonoHeaders };
                 },
                 parse: (src: string): IParsedSearch | IError => {
-                    const data = JSON.parse(src);
+                    const data = parseJson(src);
+                    if (isError(data)) {
+                        return data;
+                    }
                     const posts = Array.isArray(data) ? data : (data["posts"] || []);
                     const images: IImage[] = posts.map((img: any) => completeImage(parseJsonImage(img)));
                     const result: IParsedSearch = { images };
@@ -116,7 +137,10 @@ export const source: ISource = {
                     };
                 },
                 parse: (src: string): IParsedGallery | IError => {
-                    const raw = JSON.parse(src);
+                    const raw = parseJson(src);
+                    if (isError(raw)) {
+                        return raw;
+                    }
                     const data = Array.isArray(raw) ? raw[0] : (raw["post"] || raw);
                     const image = parseJsonImage(data);
                     const files = listFiles(data);

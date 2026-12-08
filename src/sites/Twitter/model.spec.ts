@@ -11,6 +11,21 @@ describe("Twitter", () => {
                 expect(search(source.apis.json, "Twitter")).toEqual("/1.1/statuses/user_timeline.json?count=10&include_rts=true&tweet_mode=extended&exclude_replies=false&screen_name=Twitter")
             });
 
+            it("reads order: as the result type instead of searching for it", () => {
+                const url = String(search(source.apis.json, "@artist order:newest"));
+                expect(url).toContain("screen_name=artist");
+                expect(url).not.toContain("id_desc");
+                const popular = decodeURIComponent(String(search(source.apis.json, "forest sky order:popular")));
+                expect(popular).toContain("result_type=popular");
+                expect(popular).not.toContain("popular filter");
+            });
+
+            it("keeps underscores in screen names and modifiers", () => {
+                expect(search(source.apis.json, "@some_user")).toContain("screen_name=some_user");
+                expect(search(source.apis.json, "some_user")).toContain("screen_name=some_user");
+                expect(search(source.apis.json, "user_id:123")).toContain("user_id=123");
+            });
+
             it("correctly detect flags", () => {
                 expect(search(source.apis.json, "Twitter retweets:no replies:no")).toEqual("/1.1/statuses/user_timeline.json?count=10&include_rts=false&tweet_mode=extended&exclude_replies=true&screen_name=Twitter")
             });
