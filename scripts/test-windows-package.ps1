@@ -3,6 +3,12 @@ param([Parameter(Mandatory=$true)][string]$Root, [string]$Evidence,
 $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath($Root)
 if (!(Test-Path -LiteralPath (Join-Path $Root 'package-manifest.json'))) { throw 'Extract the package before testing it.' }
+# This test rewrites settings.ini and starts the desktop inside -Root. A package never ships settings.ini and
+# the test removes the one it writes, so finding one (or the AI key, or written stories) means a real install.
+$liveMarkers = @(@('settings.ini','story-key.dat','stories.json') | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
+if ($liveMarkers.Count -gt 0) {
+    throw ("$Root holds a profile in use ($($liveMarkers -join ', ')). Extract the package into an empty folder and test that copy.")
+}
 if ((Test-Path -LiteralPath (Join-Path $Root 'qscintilla2_qt6.dll')) -and !(Test-Path -LiteralPath (Join-Path $Root 'Qt6PrintSupport.dll'))) { throw 'QScintilla requires the bundled Qt6PrintSupport.dll.' }
 $crtNames = @('msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll')
 foreach ($name in $crtNames) {

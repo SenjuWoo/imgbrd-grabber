@@ -586,15 +586,7 @@ jobs:
             /DOpenSSLDir="%OPENSSL_ROOT_DIR%" ^
             /DMySQLDir="%MYSQL_DRIVER_DIR%" ^
             scripts\windows-setup\setup.iss
-          mv scripts/windows-setup/Grabber_*.exe "Grabber_x64.exe
-
-      - name: Upload installer
-        uses: actions/upload-artifact@v7
-        with:
-          name: Grabber_x64.exe
-          path: Grabber_x64.exe
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+          mv scripts/windows-setup/Grabber_*.exe "Grabber_x64.exe"
 
       - name: Generate package
         shell: cmd
@@ -610,14 +602,31 @@ jobs:
         shell: pwsh
         run: ./scripts/test-local-ai.ps1 -Root build/package-check -TestDirectory build/local-ai-check
 
+      # Only a package and installer from a build whose package tests passed are published under their usual
+      # names: update-install.ps1 accepts CI artifacts, so a failing build must not look like a release.
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: Grabber_x64.exe
+          path: Grabber_x64.exe
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
       - name: Upload package
-        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: Grabber_x64.zip
           path: Grabber_x64.zip
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Upload package that failed its tests
+        if: ${{ failure() && hashFiles('Grabber_x64.zip') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Grabber_x64-FAILED-TESTS.zip
+          path: Grabber_x64.zip
+          retention-days: 7
 
       - name: Upload package startup diagnostics
         if: ${{ failure() }}
