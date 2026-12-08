@@ -1,4 +1,6 @@
 #include "ui/image-grid.h"
+#include <algorithm>
+#include <cmath>
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QDateTime>
@@ -275,11 +277,15 @@ void ImageGridDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opt
 		const QString cacheKey = index.data(ImageGridModel::KeyRole).toString() + '@' + QString::number(target.width()) + 'x' + QString::number(target.height()) + ':' + QString::number(pixmap.cacheKey());
 		QPixmap *scaled = m_scaled.object(cacheKey);
 		if (scaled == nullptr) {
-			const QPixmap cover = pixmap.scaled(target, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+			// Crop the part that shows first, then scale only that: scaling a very tall or wide preview to cover the
+			// tile first made an intermediate picture many times the tile's size.
+			const double factor = std::max(double(target.width()) / pixmap.width(), double(target.height()) / pixmap.height());
+			const int width = std::clamp(int(std::lround(target.width() / factor)), 1, pixmap.width());
+			const int height = std::clamp(int(std::lround(target.height() / factor)), 1, pixmap.height());
 			// Portrait art usually keeps faces near the top; bias the crop upwards.
-			const int x = (cover.width() - target.width()) / 2;
-			const int y = int((cover.height() - target.height()) * 0.2);
-			scaled = new QPixmap(cover.copy(x, y, target.width(), target.height()));
+			const int x = (pixmap.width() - width) / 2;
+			const int y = int((pixmap.height() - height) * 0.2);
+			scaled = new QPixmap(pixmap.copy(x, y, width, height).scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
 			scaled->setDevicePixelRatio(ratio);
 			m_scaled.insert(cacheKey, scaled, std::max<qint64>(1, qint64(target.width()) * target.height() * 4 / 1024));
 		}

@@ -691,6 +691,70 @@ TEST_CASE("Restoring a hidden picture forgets it from the permanent history too"
 	REQUIRE(check.readAll().contains("keyOther"));
 }
 
+TEST_CASE("Restoring a hidden picture takes back its tag preference and its copies on other sources", "[library][home][discovery]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = jsonDanbooru(profile.data());
+	auto image = QSharedPointer<Image>::create(site, QMap<QString, QString> {{"id", "961"}, {"md5", QString(32, 'E')}, {"file_url", "https://test.invalid/961.png"}, {"tags", "forest river"}}, profile.data());
+	const QString key = LibraryStore::imageKey(*image);
+	const QString alias = "md5:" + QString(32, 'e');
+	// A timed window, with the picture and another source's copy of it shown a minute ago.
+	const double minuteAgo = double(QDateTime::currentSecsSinceEpoch() - 60);
+	const QJsonObject state {{"tuning", QJsonObject {{"seenHours", 24}}}, {"seenAt", QJsonObject {{key, minuteAgo}, {alias, minuteAgo}}}};
+	QFile stateFile(DiscoveryFeed::statePath(profile->getPath()));
+	REQUIRE(stateFile.open(QIODevice::WriteOnly));
+	stateFile.write(QJsonDocument(state).toJson());
+	stateFile.close();
+
+	DiscoveryFeed feed(profile.data(), nullptr);
+	REQUIRE(feed.isSeen(key));
+	REQUIRE(feed.isSeen(alias));
+	feed.dismiss(key, {"forest"}, true, image);
+	REQUIRE(feed.neverShown({"forest"}) == "forest");
+	feed.restore({key});
+	// "Can show up again" is true: the preference hiding it set is gone, and so is the copy's alias.
+	REQUIRE(feed.neverShown({"forest"}).isEmpty());
+	REQUIRE_FALSE(feed.isSeen(key));
+	REQUIRE_FALSE(feed.isSeen(alias));
+
+	// A preference the user set again after hiding is theirs, and stays.
+	feed.dismiss(key, {"river"}, false, image);
+	TasteTuning tuning = feed.tuning();
+	tuning.tags.insert("river", TasteTuning::More);
+	feed.setTuning(tuning);
+	feed.restore({key});
+	REQUIRE(feed.tuning().tags.value("river") == TasteTuning::More);
+
+	DiscoveryFeed reloaded(profile.data(), nullptr);
+	REQUIRE(reloaded.neverShown({"forest"}).isEmpty());
+	REQUIRE(reloaded.tuning().tags.value("river") == TasteTuning::More);
+}
+
+TEST_CASE("Switching from Never to a timed window keeps recently seen pictures out", "[library][home][discovery]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	const QJsonObject state {{"tuning", QJsonObject {{"seenHours", 0}}}, {"seenAt", QJsonObject {{"recent", double(QDateTime::currentSecsSinceEpoch() - 60)}}}};
+	QFile stateFile(DiscoveryFeed::statePath(profile->getPath()));
+	REQUIRE(stateFile.open(QIODevice::WriteOnly));
+	stateFile.write(QJsonDocument(state).toJson());
+	stateFile.close();
+
+	DiscoveryFeed feed(profile.data(), nullptr);
+	REQUIRE(feed.isSeen("recent"));
+	REQUIRE(feed.seenCount() == 1);
+	TasteTuning tuning = feed.tuning();
+	tuning.seenHours = 24;
+	feed.setTuning(tuning);
+	// Seen a minute ago: "come back after 24 hours" must hold for it too.
+	REQUIRE(feed.isSeen("recent"));
+	DiscoveryFeed reloaded(profile.data(), nullptr);
+	REQUIRE(reloaded.isSeen("recent"));
+}
+
 TEST_CASE("Discover's Never keeps a shown picture out for good, past the 30 000 record cap", "[library][home][discovery]")
 {
 	QTemporaryDir directory;

@@ -725,14 +725,16 @@ void HomeTab::notInterested(const QStringList &keys, const QStringList &tags, bo
 		if (row >= 0) {
 			removed.append({row, m_grid->gridModel()->item(row)});
 		}
-		m_feed->dismiss(key, tags, never);
+		m_feed->dismiss(key, tags, never, {}, false);
 		m_grid->gridModel()->remove(key);
 	}
+	m_feed->persist(); // One write for the whole selection, not one per picture.
 	Toast::show(this, PictureActions::notInterestedMessage(tags, never), tr("Undo"), [this, keys, removed, previous]() {
 		m_feed->restore(keys);
 		m_feed->setTuning(previous);
-		for (const auto &entry : removed) {
-			m_grid->gridModel()->insert(entry.first, entry.second);
+		// Each row was recorded after the earlier ones were removed, so they go back in reverse order.
+		for (auto it = removed.crbegin(); it != removed.crend(); ++it) {
+			m_grid->gridModel()->insert(it->first, it->second);
 		}
 		m_stack->setCurrentWidget(m_grid);
 	});

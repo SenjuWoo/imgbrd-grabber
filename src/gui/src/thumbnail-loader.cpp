@@ -1,5 +1,7 @@
 #include "thumbnail-loader.h"
 #include <QBuffer>
+#include <algorithm>
+#include <cmath>
 #include <QImageReader>
 #include <QNetworkRequest>
 #include <QTimer>
@@ -179,6 +181,16 @@ void ThumbnailLoader::replyFinished()
 	if (size.isValid() && excessive(size)) {
 		fail(tr("Thumbnail has invalid or excessive image dimensions."));
 		return;
+	}
+	// A preview only has to cover its tile at up to twice the screen's pixel density. A sample-sized fallback
+	// (850 px and up) is decoded at that size instead of in full, and the feed does not keep megabytes per tile.
+	if (size.isValid() && m_bounds.isValid() && size.width() > 0 && size.height() > 0) {
+		// The reader reports the size before EXIF rotation, so cover the tile in either orientation.
+		const double bw = 2.0 * m_bounds.width(), bh = 2.0 * m_bounds.height();
+		const double cover = std::max({ bw / size.width(), bh / size.height(), bh / size.width(), bw / size.height() });
+		if (cover < 1.0 && reader.supportsOption(QImageIOHandler::ScaledSize)) {
+			reader.setScaledSize(QSize(std::max(1, int(std::ceil(size.width() * cover))), std::max(1, int(std::ceil(size.height() * cover)))));
+		}
 	}
 	const QImage pixels = reader.read();
 	if (pixels.isNull() || excessive(pixels.size())) {
