@@ -41,6 +41,8 @@ namespace
 	const QString KeyFile = QStringLiteral("story-key.dat");
 	// A stored automatic choice is reused for a week; the provider's catalogue changes, its ids less so.
 	constexpr qint64 AutoModelMaxAge = 7 * 24 * 3600;
+	// A chat answer is a few kilobytes; anything near this is a misconfigured endpoint, not a story.
+	constexpr qint64 MaxReplyBytes = 4 * 1024 * 1024;
 
 	// Automatic choices are cached per role, each with its own provider identity: resolving a text model must
 	// never make a vision model from another provider look current, or the other way round.
@@ -512,12 +514,50 @@ QStringList PictureStory::prioritizedTags(const QStringList &tags, int budget)
 	return ordered.mid(0, budget);
 }
 
-QString PictureStory::metadataBlock(const Image &image) const
+StorySubject StorySubject::fromImage(const Image &image)
+{
+	StorySubject subject;
+	subject.key = LibraryStore::imageKey(image);
+	if (subject.key.isEmpty()) {
+		subject.key = image.pageUrl().toString();
+	}
+	subject.name = image.name();
+	subject.tags = image.tags();
+	if (image.parentSite() != nullptr) {
+		subject.site = image.parentSite()->name();
+	}
+	subject.size = image.size();
+	subject.pictureUrl = ::pictureUrl(image);
+	return subject;
+}
+
+StorySubject StorySubject::fromEntry(const LibraryEntry &entry, Profile *profile)
+{
+	StorySubject subject;
+	Image image(profile);
+	if (!entry.image.value("website").toString().isEmpty() && image.read(entry.image, profile->getSites())) {
+		subject = fromImage(image);
+	} else {
+		subject.name = entry.image.value("name").toString();
+		for (const QString &tag : entry.tags()) {
+			subject.tags.append(Tag(tag));
+		}
+		const int width = entry.image.value("width").toVariant().toInt();
+		const int height = entry.image.value("height").toVariant().toInt();
+		if (width > 0 && height > 0) {
+			subject.size = QSize(width, height);
+		}
+	}
+	subject.key = entry.key; // Stories belong to the Library picture, whatever its metadata says now.
+	return subject;
+}
+
+QString PictureStory::metadataBlock(const StorySubject &subject)
 {
 	// Names first: who a character is and which series they come from cannot be seen in the picture, so those
 	// tags are never dropped for space. The general list is reordered so actions and clothing survive the budget.
 	QStringList characters, series, artists, general;
-	for (const Tag &tag : image.tags()) {
+	for (const Tag &tag : subject.tags) {
 		const QString type = tag.type().name();
 		if (tag.text().isEmpty()) {
 			continue;
@@ -534,9 +574,9 @@ QString PictureStory::metadataBlock(const Image &image) const
 	}
 	if (characters.isEmpty() && series.isEmpty() && general.isEmpty()) {
 		// Older Library entries carry no tag types: use the plain list without the usual noise.
-		for (const QString &tag : image.tagsString()) {
-			if (!isNoiseTag(tag)) {
-				general.append(tag);
+		for (const Tag &tag : subject.tags) {
+			if (!tag.text().isEmpty() && !isNoiseTag(tag.text())) {
+				general.append(tag.text());
 			}
 		}
 	}
@@ -555,13 +595,13 @@ QString PictureStory::metadataBlock(const Image &image) const
 	if (!ordered.isEmpty()) {
 		lines.append(QStringLiteral("Tags: ") + ordered.join(' '));
 	}
-	if (!image.name().isEmpty()) {
-		lines.append(QStringLiteral("Title: ") + image.name());
+	if (!subject.name.isEmpty()) {
+		lines.append(QStringLiteral("Title: ") + subject.name);
 	}
-	if (image.parentSite() != nullptr) {
-		lines.append(QStringLiteral("From: ") + image.parentSite()->name());
+	if (!subject.site.isEmpty()) {
+		lines.append(QStringLiteral("From: ") + subject.site);
 	}
-	const QSize size = image.size();
+	const QSize size = subject.size;
 	if (size.isValid() && !size.isEmpty()) {
 		lines.append(QStringLiteral("Size: %1x%2").arg(size.width()).arg(size.height()));
 	}
@@ -573,12 +613,16 @@ void PictureStory::generate(const QSharedPointer<Image> &image, const QString &l
 	if (image.isNull()) {
 		return;
 	}
-	abort();
-	m_image = image;
-	m_key = LibraryStore::imageKey(*image);
-	if (m_key.isEmpty()) {
-		m_key = image->pageUrl().toString();
+	generate(StorySubject::fromImage(*image), localPath, allowTagsOnly);
+}
+
+void PictureStory::generate(const StorySubject &subject, const QString &localPath, bool allowTagsOnly)
+{
+	if (subject.isEmpty()) {
+		return;
 	}
+	abort();
+	m_key = subject.key;
 	m_error = Error::None;
 	m_usedPicture = false;
 	m_visionFallback = false;
@@ -589,11 +633,11 @@ void PictureStory::generate(const QSharedPointer<Image> &image, const QString &l
 	m_quality = quality(m_profile);
 	m_budgetRetried = false;
 	m_maxTokens = 2000;
-	m_pictureUrl = pictureUrl(*image);
+	m_pictureUrl = subject.pictureUrl;
 	// A downloaded copy on disk is preferred even when the picture has a URL: hotlink-blocked or
 	// login-only URLs would otherwise leave the model answering from the tags alone.
 	m_localDataUrl = imageDataUrl(localPath);
-	m_prompt = metadataBlock(*image);
+	m_prompt = metadataBlock(subject);
 	m_model = model(m_profile);
 
 	const QString problem = settingsProblem(m_profile);
@@ -752,6 +796,12 @@ void PictureStory::send(bool withPicture)
 
 	m_reply = m_manager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
 	connect(m_reply, &QNetworkReply::finished, this, &PictureStory::finished);
+	connect(m_reply, &QNetworkReply::downloadProgress, m_reply, [reply = m_reply](qint64 received, qint64 total) {
+		if (received > MaxReplyBytes || total > MaxReplyBytes) {
+			reply->setProperty("tooLarge", true);
+			reply->abort();
+		}
+	});
 	// The writing pass may run on another model; the story is recorded against the one that wrote it.
 	m_model = modelToUse;
 	if (m_sceneStage) {
@@ -768,6 +818,11 @@ void PictureStory::finished()
 	QNetworkReply *reply = m_reply;
 	m_reply = nullptr;
 	const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+	if (reply->property("tooLarge").toBool()) {
+		reply->deleteLater();
+		fail(Error::Provider, tr("The AI provider sent an answer larger than %1 MB; check the base URL.").arg(MaxReplyBytes / (1024 * 1024)));
+		return;
+	}
 	const QByteArray data = reply->readAll();
 	const QJsonObject root = QJsonDocument::fromJson(data).object();
 	reply->deleteLater();

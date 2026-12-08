@@ -274,7 +274,7 @@ void LibraryImageDialog::showCurrent()
 	if (local.value("extended_reader").toString() == "unavailable") {
 		overview += "\n\n" + tr("Extended metadata reader") + "\n" + tr("ExifTool was unavailable during the last import. Basic embedded text and sidecars were checked. Install ExifTool beside Grabber or in PATH, then use Import pictures → Recheck metadata for EXIF/IPTC/XMP coverage.");
 	}
-	overview += "\n\n" + tr("Likes, favorites and collections work even without tags, and stay attached when you link a source. Recommendations are planned; no recommendation feed is running yet.");
+	overview += "\n\n" + tr("Likes, favorites and collections work even without tags, and stay attached when you link a source. Likes and favorites with tags also shape what Discover suggests.");
 	m_metadata->setPlainText(overview);
 	m_rawMetadata->setPlainText(QString::fromUtf8(QJsonDocument(entry.image).toJson(QJsonDocument::Indented)));
 	if ((available && (navigated || !m_notes->document()->isModified())) || (navigated && !available)) {
@@ -299,13 +299,16 @@ void LibraryImageDialog::showCurrent()
 		QImageReader reader(existing);
 		reader.setAutoTransform(true);
 		const QSize size = reader.size();
-		if (size.isValid() && qint64(size.width()) * size.height() <= 40000000 && size.width() <= 32768 && size.height() <= 32768) {
+		const bool oversized = size.isValid() && (qint64(size.width()) * size.height() > 40000000 || size.width() > 32768 || size.height() > 32768);
+		if (size.isValid() && !oversized) {
 			if (size.width() > 4096 || size.height() > 4096) {
 				reader.setScaledSize(size.scaled(QSize(4096, 4096), Qt::KeepAspectRatio));
 			}
 			image = reader.read();
 		}
-		if (image.isNull()) {
+		if (oversized) {
+			notice = tr("The original is %1 × %2 pixels, more than the viewer opens. Showing the saved preview; Open original opens the full file.").arg(size.width()).arg(size.height());
+		} else if (image.isNull()) {
 			notice = tr("The original could not be decoded. Showing the saved preview.");
 		}
 	} else {

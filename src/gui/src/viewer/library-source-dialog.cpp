@@ -195,6 +195,19 @@ LibrarySourceDialog::LibrarySourceDialog(Profile *profile, const QString &key, Q
 		if (!m_page.isNull()) {
 			log(QStringLiteral("Source lookup on %1 timed out").arg(m_page->site()->url()), Logger::Warning);
 			lookupNext(m_hash->currentData().toString()); // A slow source does not hold up the others.
+		} else if (m_pixivReply) {
+			log(QStringLiteral("Pixiv lookup timed out: %1").arg(m_pixivReply->url().toString()), Logger::Warning);
+			NetworkReply *reply = m_pixivReply.data();
+			m_pixivReply.clear();
+			disconnect(reply, nullptr, this, nullptr);
+			reply->abort();
+			reply->deleteLater();
+			if (m_artwork.isValid()) {
+				tryPixivFile(); // A stalled original download: try the next guess, or offer the sample.
+			} else {
+				cancelLookup();
+				m_status->setText(tr("Pixiv did not answer in time. Try again later."));
+			}
 		}
 	});
 }
@@ -435,6 +448,8 @@ void LibrarySourceDialog::findOnPixiv()
 	}
 	cancelLookup();
 	clearCandidates();
+	m_artwork = PixivArtwork();
+	m_pixivFiles.clear();
 	m_pixiv->setEnabled(false);
 	m_status->setText(tr("Asking Pixiv about artwork #%1…").arg(m_pixivId.first));
 	PixivArtwork artwork;
@@ -476,6 +491,7 @@ void LibrarySourceDialog::tryPixivFile()
 	m_status->setText(tr("Comparing your file with Pixiv's original…"));
 	const QUrl url = m_pixivFiles.takeFirst();
 	m_pixivReply = site->get(url, Site::QueryType::Img, m_artwork.pageUrl(), "image");
+	m_timeout->start(60000); // An original can be large; the timer is only for a stalled transfer.
 	connect(m_pixivReply, &NetworkReply::finished, this, [this, url, reply = m_pixivReply.data()]() {
 		if (reply != m_pixivReply) {
 			return;

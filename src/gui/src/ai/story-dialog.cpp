@@ -41,15 +41,47 @@ namespace
 }
 
 
+namespace
+{
+	StorySubject subjectFor(Profile *profile, const QSharedPointer<Image> &image)
+	{
+		if (image.isNull()) {
+			return {};
+		}
+		StorySubject subject = StorySubject::fromImage(*image);
+		// A picture linked to a Library import, or saved from another source, shares that picture's story.
+		const QString library = profile->library()->keyForImage(*image);
+		if (!library.isEmpty()) {
+			subject.key = library;
+		}
+		return subject;
+	}
+
+	QString legacyKeyFor(Profile *profile, const LibraryEntry &entry)
+	{
+		// Before 7.23 the dialog kept stories under the source's own key, not the Library picture's.
+		Image image(profile);
+		if (entry.image.value("website").toString().isEmpty() || !image.read(entry.image, profile->getSites())) {
+			return {};
+		}
+		return StorySubject::fromImage(image).key;
+	}
+}
+
 StoryDialog::StoryDialog(Profile *profile, const QSharedPointer<Image> &image, QWidget *parent)
-	: QDialog(parent), m_profile(profile), m_image(image), m_story(new PictureStory(profile, this))
+	: StoryDialog(profile, subjectFor(profile, image), image.isNull() ? QString() : StorySubject::fromImage(*image).key, parent)
+{}
+
+StoryDialog::StoryDialog(Profile *profile, const LibraryEntry &entry, QWidget *parent)
+	: StoryDialog(profile, StorySubject::fromEntry(entry, profile), legacyKeyFor(profile, entry), parent)
+{}
+
+StoryDialog::StoryDialog(Profile *profile, StorySubject subject, const QString &legacyKey, QWidget *parent)
+	: QDialog(parent), m_profile(profile), m_subject(std::move(subject)), m_story(new PictureStory(profile, this))
 {
 	setWindowTitle(tr("Story behind the picture"));
 	resize(560, 480);
-	m_key = image.isNull() ? QString() : LibraryStore::imageKey(*image);
-	if (m_key.isEmpty() && !image.isNull()) {
-		m_key = image->pageUrl().toString();
-	}
+	m_key = m_subject.key;
 
 	m_text = new QPlainTextEdit(this);
 	m_text->setReadOnly(true);
@@ -161,7 +193,7 @@ StoryDialog::StoryDialog(Profile *profile, const QSharedPointer<Image> &image, Q
 		// Offer the three ways forward the failure allows, and only those.
 		const PictureStory::Error kind = m_story->errorKind();
 		const bool pictureProblem = kind == PictureStory::Error::ImageRejected || kind == PictureStory::Error::NoPicture;
-		m_tagsOnly->setVisible(pictureProblem && !m_image.isNull());
+		m_tagsOnly->setVisible(pictureProblem && !m_subject.isEmpty());
 		if (kind == PictureStory::Error::InvalidModel || kind == PictureStory::Error::ImageRejected) {
 			showSettings(true);
 		}
@@ -169,7 +201,11 @@ StoryDialog::StoryDialog(Profile *profile, const QSharedPointer<Image> &image, Q
 	});
 
 	// A story already written is shown as is; otherwise write it if the provider is set up.
-	const QString existing = StoryStore(profile->getPath()).story(m_key);
+	const StoryStore stories(profile->getPath());
+	QString existing = stories.story(m_key);
+	if (existing.isEmpty() && !legacyKey.isEmpty() && legacyKey != m_key) {
+		existing = stories.story(legacyKey);
+	}
 	if (!existing.isEmpty()) {
 		m_text->setPlainText(existing);
 		m_status->setText(tr("Saved story."));
@@ -262,7 +298,7 @@ void StoryDialog::pickVisionModel()
 
 void StoryDialog::generate(bool tagsOnly)
 {
-	if (m_image.isNull()) {
+	if (m_subject.isEmpty()) {
 		return;
 	}
 	saveSettings();
@@ -275,7 +311,7 @@ void StoryDialog::generate(bool tagsOnly)
 	m_generate->setEnabled(false);
 	m_tagsOnly->setVisible(false);
 	m_status->setText(tagsOnly ? tr("Writing from tags…") : tr("Writing…"));
-	m_story->generate(m_image, localPathFor(m_profile, m_key), tagsOnly);
+	m_story->generate(m_subject, localPathFor(m_profile, m_key), tagsOnly);
 }
 
 
@@ -296,13 +332,14 @@ namespace
 						if (!entry.favorite || entry.image.isEmpty() || store.contains(entry.key) || collected.contains(entry.key)) {
 							continue;
 						}
-						auto image = QSharedPointer<Image>::create(m_profile);
-						if (image->read(entry.image, m_profile->getSites())) {
-							collected.insert(entry.key);
-							m_keys.append(entry.key);
-							m_paths.append(localPathFor(m_profile, entry.key, collection));
-							m_images.append(image);
+						const QString legacy = legacyKeyFor(m_profile, entry);
+						if (!legacy.isEmpty() && store.contains(legacy)) {
+							continue; // Written by the dialog before stories were kept under the Library picture.
 						}
+						// Imports without a source are included: their local file is sent instead of a URL.
+						collected.insert(entry.key);
+						m_paths.append(localPathFor(m_profile, entry.key, collection));
+						m_subjects.append(StorySubject::fromEntry(entry, m_profile));
 					}
 				};
 				add(0);
@@ -321,12 +358,12 @@ namespace
 
 			void run()
 			{
-				if (m_images.isEmpty()) {
-					Toast::show(m_parent, tr("Every favorite already has a story."), 3000);
+				if (m_subjects.isEmpty()) {
+					Toast::show(m_parent, StoryDialog::tr("Every favorite already has a story."), 3000);
 					deleteLater();
 					return;
 				}
-				m_progress = new QProgressDialog(tr("Writing stories for favorites…"), tr("Stop"), 0, int(m_images.size()), m_parent);
+				m_progress = new QProgressDialog(StoryDialog::tr("Writing stories for favorites…"), StoryDialog::tr("Stop"), 0, int(m_subjects.size()), m_parent);
 				m_progress->setWindowModality(Qt::WindowModal);
 				m_progress->setMinimumDuration(0);
 				connect(m_progress, &QProgressDialog::canceled, this, [this]() {
@@ -336,7 +373,7 @@ namespace
 					deleteLater();
 				});
 				connect(m_writer, &PictureStory::ready, this, [this](const QString &, const QString &text) {
-					m_store.setStory(m_keys.value(m_index), text, m_writer->modelUsed());
+					m_store.setStory(m_subjects.value(m_index).key, text, m_writer->modelUsed());
 					++m_index;
 					next();
 				});
@@ -344,7 +381,7 @@ namespace
 					if (m_progress != nullptr) {
 						m_progress->close();
 					}
-					QMessageBox box(QMessageBox::Warning, tr("Story"), tr("Stopped after %n story(ies): %1", "", m_index).arg(error), QMessageBox::Ok, m_parent);
+					QMessageBox box(QMessageBox::Warning, StoryDialog::tr("Story"), StoryDialog::tr("Stopped after %n story(ies): %1", "", m_index).arg(error), QMessageBox::Ok, m_parent);
 					// The reason comes from the provider: shown as text, never rendered as HTML.
 					box.setTextFormat(Qt::PlainText);
 					box.exec();
@@ -359,11 +396,11 @@ namespace
 				if (m_stopped) {
 					return;
 				}
-				if (m_index >= m_images.size()) {
+				if (m_index >= m_subjects.size()) {
 					if (m_progress != nullptr) {
 						m_progress->close();
 					}
-					Toast::show(m_parent, tr("Wrote %n story(ies) for favorites.", "", int(m_images.size())), 3500);
+					Toast::show(m_parent, StoryDialog::tr("Wrote %n story(ies) for favorites.", "", int(m_subjects.size())), 3500);
 					deleteLater();
 					return;
 				}
@@ -375,7 +412,7 @@ namespace
 					return;
 				}
 				// m_index only moves in ready(), so the story is saved under the picture it was written for.
-				m_writer->generate(m_images.at(m_index), m_paths.value(m_index));
+				m_writer->generate(m_subjects.at(m_index), m_paths.value(m_index));
 			}
 
 			Profile *m_profile;
@@ -383,9 +420,8 @@ namespace
 			StoryStore m_store;
 			PictureStory *m_writer;
 			QPointer<QProgressDialog> m_progress;
-			QStringList m_keys;
 			QStringList m_paths;
-			QList<QSharedPointer<Image>> m_images;
+			QList<StorySubject> m_subjects;
 			int m_index = 0;
 			bool m_stopped = false;
 	};

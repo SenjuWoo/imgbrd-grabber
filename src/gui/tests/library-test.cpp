@@ -151,6 +151,10 @@ TEST_CASE("Library actions synchronize real widgets and scoped SQLite state", "[
 	REQUIRE(!profile->library()->entry(secondKey).favorite);
 	// Rating changes update tiles in place: the selection survives.
 	REQUIRE(grid->selectedKeys().size() == 2);
+	// A change that keeps the same pictures still refreshes what the tile shows.
+	REQUIRE(profile->library()->setNotes(key, "Rainy afternoon"));
+	REQUIRE(QTest::qWaitFor([model, key]() { return model->data(model->index(model->row(key)), Qt::ToolTipRole).toString().contains("Rainy afternoon"); }, 3000));
+	REQUIRE(grid->selectedKeys().size() == 2);
 	QTest::mouseClick(library.findChild<QPushButton*>("libraryClearSelection"), Qt::LeftButton);
 	REQUIRE(grid->selectedKeys().isEmpty());
 	REQUIRE_FALSE(library.findChild<QToolButton*>("libraryLike")->isVisible());
