@@ -1,16 +1,39 @@
 #ifndef PICTURE_STORY_H
 #define PICTURE_STORY_H
 
+#include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QSharedPointer>
+#include <QSize>
 #include <QString>
 #include <QStringList>
 #include "ai/story-models.h"
+#include "tags/tag.h"
 
 
 class Image;
 class Profile;
+struct LibraryEntry;
+
+/**
+ * What a story is written from. A website picture fills it from its Image; a Library import that has no source
+ * yet has no Image at all, only its name, tags and local file.
+ */
+struct StorySubject
+{
+	QString key;
+	QString name;
+	QList<Tag> tags;
+	QString site; // Source name, empty for a local file.
+	QSize size;
+	QString pictureUrl; // http(s) file URL a provider can fetch; empty when there is none.
+
+	static StorySubject fromImage(const Image &image);
+	/** From a Library entry: its own metadata when that reads as a website picture, else what the import found. */
+	static StorySubject fromEntry(const LibraryEntry &entry, Profile *profile);
+	bool isEmpty() const { return key.isEmpty() && name.isEmpty() && tags.isEmpty(); }
+};
 class QNetworkAccessManager;
 class QNetworkReply;
 class QUrl;
@@ -97,6 +120,7 @@ class PictureStory : public QObject
 		 * sent is an error, never a quiet tags-only story.
 		 */
 		void generate(const QSharedPointer<Image> &image, const QString &localPath = {}, bool allowTagsOnly = false);
+		void generate(const StorySubject &subject, const QString &localPath = {}, bool allowTagsOnly = false);
 		void abort();
 		bool busy() const;
 		/** Whether the story rests on the picture itself (sent directly, or read by the vision pass). */
@@ -123,7 +147,7 @@ class PictureStory : public QObject
 		void send(bool withPicture);
 		void finished();
 		void fail(Error kind, const QString &message);
-		QString metadataBlock(const Image &image) const;
+		static QString metadataBlock(const StorySubject &subject);
 
 		Profile *m_profile;
 		QNetworkAccessManager *m_manager;
@@ -131,7 +155,6 @@ class PictureStory : public QObject
 		QPointer<StoryModelCatalog> m_catalog;
 		// Bumped on every abort(): a reply or catalogue answer from an older run must never touch this one.
 		int m_generation = 0;
-		QSharedPointer<Image> m_image;
 		QString m_key;
 		QString m_prompt;
 		QString m_scene;

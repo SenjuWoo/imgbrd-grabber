@@ -215,6 +215,30 @@ void ImageGridModel::setRating(const QString &key, bool liked, bool favorite)
 	emit dataChanged(index(position), index(position), {LikedRole, FavoriteRole});
 }
 
+void ImageGridModel::update(const ImageGridItem &item)
+{
+	const int position = row(item.key);
+	if (position < 0) {
+		return;
+	}
+	ImageGridItem &current = m_items[position];
+	const bool picture = current.encoded != item.encoded || (!item.pixmap.isNull() && current.pixmap.cacheKey() != item.pixmap.cacheKey());
+	if (!picture && current.title == item.title && current.tooltip == item.tooltip && current.badge == item.badge && current.liked == item.liked && current.favorite == item.favorite) {
+		return;
+	}
+	if (picture) {
+		current.encoded = item.encoded;
+		current.pixmap = item.pixmap;
+		m_decoded.remove(item.key);
+	}
+	current.title = item.title;
+	current.tooltip = item.tooltip;
+	current.badge = item.badge;
+	current.liked = item.liked;
+	current.favorite = item.favorite;
+	emit dataChanged(index(position), index(position));
+}
+
 void ImageGridModel::insert(int position, const ImageGridItem &item)
 {
 	if (item.key.isEmpty() || m_rows.contains(item.key)) {

@@ -113,7 +113,14 @@ void LibraryBatchSourceDialog::toggle()
 		return;
 	}
 	m_running = true;
-	m_job = -1;
+	if (m_job < 0 || m_job >= m_jobs.size()) {
+		// A new run: results from the last one would be listed twice.
+		m_list->clear();
+		m_matches.clear();
+		m_job = -1;
+	} else {
+		--m_job; // Resume with the picture the stop interrupted, not from the first one.
+	}
 	m_start->setText(tr("Stop"));
 	m_link->setEnabled(false);
 	nextJob();
@@ -137,7 +144,9 @@ void LibraryBatchSourceDialog::stop()
 void LibraryBatchSourceDialog::nextJob()
 {
 	if (!m_running) { return; }
-	if (++m_job >= m_jobs.size()) {
+	// Pictures linked since the dialog opened (here or elsewhere) are not asked again.
+	while (++m_job < m_jobs.size() && !m_store->entry(m_jobs[m_job].key).image.value("website").toString().isEmpty()) {}
+	if (m_job >= m_jobs.size()) {
 		stop();
 		m_progress->setValue(m_progress->maximum());
 		m_status->setText(m_matches.isEmpty() ? tr("No source has these hashes (deleted there, or from another site). Use Find source… with a reverse image search on single pictures.")

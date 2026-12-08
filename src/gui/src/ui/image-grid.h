@@ -45,6 +45,8 @@ class ImageGridModel : public QAbstractListModel
 		QStringList keys() const;
 		void setPixmap(const QString &key, const QPixmap &pixmap);
 		void setRating(const QString &key, bool liked, bool favorite);
+		// Refreshes everything shown for an existing row (title, tooltip, badge, rating, thumbnail) in place.
+		void update(const ImageGridItem &item);
 		void remove(const QString &key);
 		void insert(int row, const ImageGridItem &item);
 

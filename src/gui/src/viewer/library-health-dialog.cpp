@@ -129,9 +129,17 @@ void LibraryHealthDialog::removeSelected()
 	if (QMessageBox::question(this, tr("Remove from Library"), tr("Remove %n picture(s) from the Library catalog? Likes, favorites and notes of these entries are lost. Files on your disk stay.", "", int(items.size())), QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
 		return;
 	}
+	int failed = 0;
+	QString error;
 	for (auto *item : items) {
-		m_store->removeImage(item->data(Qt::UserRole).toString());
+		if (!m_store->removeImage(item->data(Qt::UserRole).toString())) {
+			++failed;
+			error = m_store->lastError();
+		}
 	}
 	emit libraryChanged();
 	refresh();
+	if (failed > 0) {
+		QMessageBox::warning(this, tr("Remove from Library"), tr("%n picture(s) could not be removed: %1", "", failed).arg(error));
+	}
 }

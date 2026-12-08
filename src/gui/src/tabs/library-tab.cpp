@@ -589,9 +589,10 @@ void LibraryTab::reload()
 
 	auto *model = m_grid->gridModel();
 	if (model->keys() == m_viewKeys) {
-		// Same pictures in the same order: update in place so scrolling and selection stay put.
+		// Same pictures in the same order: update in place so scrolling and selection stay put. Everything shown is
+		// refreshed, not only the rating: a linked source, a new note or a new thumbnail keeps the same key.
 		for (const auto &item : items) {
-			model->setRating(item.key, item.liked, item.favorite);
+			model->update(item);
 		}
 	} else {
 		const int scroll = m_grid->verticalScrollBar()->value();
@@ -885,12 +886,8 @@ void LibraryTab::imageMenu(const QStringList &selected, const QPoint &globalPosi
 			}
 		});
 		menu.addAction(tr("AI story…"), this, [this, entry]() {
-			auto image = QSharedPointer<Image>::create(m_profile);
-			if (!image->read(entry.image, m_profile->getSites())) {
-				QMessageBox::warning(this, tr("Story"), tr("This picture has no metadata to write a story from."));
-				return;
-			}
-			StoryDialog(m_profile, image, this).exec();
+			// Imports without a source get a story too: from their local file, name and tags.
+			StoryDialog(m_profile, entry, this).exec();
 		});
 		if (m_collection > 0) {
 			menu.addAction(tr("Use as collection cover"), this, [this, key]() {

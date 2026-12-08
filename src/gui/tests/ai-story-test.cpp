@@ -26,6 +26,8 @@
 #include "ai/story-models.h"
 #include "backup.h"
 #include "models/image.h"
+#include "models/library-importer.h"
+#include "models/library-store.h"
 #include "models/profile.h"
 #include "models/site.h"
 #include "models/story-store.h"
@@ -202,6 +204,7 @@ namespace
 					setError(QNetworkReply::ProtocolInvalidOperationError, QStringLiteral("HTTP %1").arg(m_status));
 				}
 				setFinished(true);
+				emit downloadProgress(m_body.size(), m_body.size());
 				emit readyRead();
 				emit finished();
 			}
@@ -331,6 +334,70 @@ TEST_CASE("A vision request carries the picture, the names and the tags", "[gui]
 	REQUIRE(story.usedPicture());
 	REQUIRE_FALSE(story.visionFallback());
 	REQUIRE(story.modelUsed() == "vendor/vision-model");
+}
+
+TEST_CASE("A Library import without a source gets a story from its own file and tags", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+
+	const QString path = QDir(directory.path()).filePath("import.png");
+	QImage picture(64, 48, QImage::Format_RGB32);
+	picture.fill(Qt::darkGreen);
+	REQUIRE(picture.save(path));
+	LibraryImportData data = LibraryImporter::inspect(path);
+	REQUIRE(data.error.isEmpty());
+	data.title = "Evening walk";
+	data.tags = QStringList {"forest", "red_dress"};
+	const QString key = profile.library()->saveLocalImage(data);
+	REQUIRE(!key.isEmpty());
+	const LibraryEntry entry = profile.library()->entry(key);
+	REQUIRE(entry.image.value("website").toString().isEmpty());
+
+	const StorySubject subject = StorySubject::fromEntry(entry, &profile);
+	REQUIRE(subject.key == key);
+	REQUIRE(subject.site.isEmpty());
+	REQUIRE(subject.pictureUrl.isEmpty());
+
+	FakeNetwork network;
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy ready(&story, &PictureStory::ready);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(subject, path);
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+
+	REQUIRE(failed.count() == 0);
+	REQUIRE(ready.count() == 1);
+	REQUIRE(ready.first().first().toString() == key); // Kept under the Library picture, like the favorites batch.
+	const QByteArray body = network.bodies.first();
+	REQUIRE(body.contains("data:image/jpeg;base64,"));
+	REQUIRE(body.contains("forest"));
+	REQUIRE(body.contains("Evening walk"));
+	REQUIRE_FALSE(body.contains("From: "));
+}
+
+TEST_CASE("An oversized provider answer is refused instead of read", "[gui][story]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> owned(makeLibraryProfile(directory.path()));
+	Profile &profile = *owned;
+	prepareStory(&profile);
+
+	FakeNetwork network;
+	network.answers.append(QByteArray(5 * 1024 * 1024, ' ') + R"({"choices":[{"message":{"content":"Too much."}}]})");
+	PictureStory story(&profile, nullptr, &network);
+	QSignalSpy ready(&story, &PictureStory::ready);
+	QSignalSpy failed(&story, &PictureStory::failed);
+	story.generate(taggedImage(&profile), {}, true);
+	spinUntil([&]() { return ready.count() + failed.count() > 0; });
+
+	REQUIRE(ready.count() == 0);
+	REQUIRE(failed.count() == 1);
+	REQUIRE(failed.first().at(1).toString().contains("larger than"));
 }
 
 TEST_CASE("A picture that cannot be sent is an error until tags only is chosen", "[gui][story]")

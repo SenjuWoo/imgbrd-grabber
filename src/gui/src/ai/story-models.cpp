@@ -128,9 +128,22 @@ void StoryModelCatalog::fetch()
 
 	m_reply = m_manager->get(request);
 	QNetworkReply *reply = m_reply;
+	// OpenRouter's full list is a few megabytes; a reply far past that is not a model list.
+	constexpr qint64 MaxListBytes = 32 * 1024 * 1024;
+	connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received, qint64 total) {
+		if (received > MaxListBytes || total > MaxListBytes) {
+			reply->setProperty("tooLarge", true);
+			reply->abort();
+		}
+	});
 	connect(reply, &QNetworkReply::finished, this, [this, reply]() {
 		if (m_reply == reply) {
 			m_reply = nullptr;
+		}
+		if (reply->property("tooLarge").toBool()) {
+			reply->deleteLater();
+			emit failed(tr("The model list is larger than %1 MB; check the AI base URL.").arg(MaxListBytes / (1024 * 1024)));
+			return;
 		}
 		const QByteArray body = reply->readAll();
 		const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();

@@ -118,12 +118,24 @@ TEST_CASE("Batch source lookup proposes exact MD5 matches and links only what is
 	REQUIRE(list->item(0)->checkState() == Qt::Checked);
 	REQUIRE(profile->library()->entry(key).image.value("website").toString().isEmpty()); // nothing linked yet
 
+	// Running the lookup again starts a new run instead of listing the same match twice.
+	CustomNetworkAccessManager::NextFiles.enqueue(response);
+	QTest::mouseClick(start, Qt::LeftButton);
+	REQUIRE(QTest::qWaitFor([&]() { return start->text() == "Start lookup"; }, 10000));
+	REQUIRE(list->count() == 1);
+
 	list->item(0)->setCheckState(Qt::Unchecked);
 	REQUIRE_FALSE(link->isEnabled());
 	list->item(0)->setCheckState(Qt::Checked);
 	QTest::mouseClick(link, Qt::LeftButton);
 	REQUIRE(profile->library()->entry(key).image.value("website").toString() == site->url());
 	REQUIRE(profile->library()->entry(key).tags().contains("forest"));
+	REQUIRE(list->count() == 0);
+
+	// A picture linked since the dialog opened is not asked about again.
+	CustomNetworkAccessManager::NextFiles.clear();
+	QTest::mouseClick(start, Qt::LeftButton);
+	REQUIRE(QTest::qWaitFor([&]() { return start->text() == "Start lookup"; }, 10000));
 	REQUIRE(list->count() == 0);
 }
 

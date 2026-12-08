@@ -3,6 +3,7 @@
 
 #include <QDialog>
 #include <QSharedPointer>
+#include "ai/picture-story.h"
 
 
 class Image;
@@ -13,7 +14,7 @@ class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 class QWidget;
-class PictureStory;
+struct LibraryEntry;
 
 /**
  * Shows the AI-written story behind one picture, and writes it when there is none yet.
@@ -24,13 +25,17 @@ class StoryDialog : public QDialog
 	Q_OBJECT
 
 	public:
+		/** A picture from a website: its story is kept under its Library picture when it is saved there. */
 		StoryDialog(Profile *profile, const QSharedPointer<Image> &image, QWidget *parent = nullptr);
+		/** A Library picture, including imports that have no source yet. */
+		StoryDialog(Profile *profile, const LibraryEntry &entry, QWidget *parent = nullptr);
 		~StoryDialog() override;
 
 		/** Writes a story for every favorited Library picture that has none, one at a time. */
 		static void writeForFavorites(Profile *profile, QWidget *parent);
 
 	private:
+		StoryDialog(Profile *profile, StorySubject subject, const QString &legacyKey, QWidget *parent);
 		void generate(bool tagsOnly = false);
 		void showSettings(bool visible);
 		void saveSettings();
@@ -38,7 +43,7 @@ class StoryDialog : public QDialog
 		void pickVisionModel();
 
 		Profile *m_profile;
-		QSharedPointer<Image> m_image;
+		StorySubject m_subject;
 		QString m_key;
 		PictureStory *m_story;
 		QPlainTextEdit *m_text;
