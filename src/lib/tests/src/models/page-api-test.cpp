@@ -120,7 +120,8 @@ TEST_CASE("PageApi")
 		// Every page of a limited site waits out one shared limit and retries: dropping the followers made
 		// searches come back with only the pictures of whichever request happened to be first.
 		Site *site = sites.first();
-		site->setSetting("download/throttle_retry", 3600, 60);
+		// The shortest real wait (1 s) still proves the follower waits and retries instead of failing.
+		site->setSetting("download/throttle_retry", 1, 60);
 		CustomNetworkAccessManager::NextFiles.clear();
 		CustomNetworkAccessManager::NextFiles.enqueue("429");
 		CustomNetworkAccessManager::NextFiles.enqueue("429");

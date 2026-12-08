@@ -48,6 +48,8 @@ TEST_CASE("PackLoader")
 
 		Source source("tests/resources/sites/Danbooru (2.0)");
 		Site site("danbooru.donmai.us", &source, profile);
+		site.setSetting("download/throttle_page", 0, 1); // Mocked pages need no spacing: 1 s per page was most of the run.
+		site.loadConfig();
 
 		// Login first
 		QSignalSpy spy(&site, SIGNAL(loggedIn(Site*, Site::LoginResult)));
@@ -84,6 +86,8 @@ TEST_CASE("PackLoader")
 
 		Source source("tests/resources/sites/Gelbooru (0.2)");
 		Site site("gelbooru.com", &source, profile);
+		site.setSetting("download/throttle_page", 0, 1); // Mocked pages need no spacing: 1 s per page was most of the run.
+		site.loadConfig();
 
 		// Login first
 		QSignalSpy spy(&site, SIGNAL(loggedIn(Site*, Site::LoginResult)));
@@ -120,6 +124,8 @@ TEST_CASE("PackLoader")
 
 		Source source("tests/resources/sites/E-Hentai");
 		Site site("e-hentai.org", &source, profile);
+		site.setSetting("download/throttle_page", 0, 1); // Mocked pages need no spacing: 1 s per page was most of the run.
+		site.loadConfig();
 
 		// Login first
 		QSignalSpy spy(&site, SIGNAL(loggedIn(Site*, Site::LoginResult)));
