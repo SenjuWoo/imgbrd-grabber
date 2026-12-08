@@ -44,6 +44,8 @@ class Logger : public QObject
 		void setLogFile(const QString &path);
 		void setLogLevel(LogLevel level);
 		void setConsoleOutputLevel(LogLevel level);
+		/** Sends every console log line to stderr, so stdout carries only a command's result (JSON output). */
+		void setConsoleStderrOnly(bool stderrOnly);
 		void log(const QString &message, LogLevel level = Info);
 		void logCommand(const QString &);
 		void logCommandSql(const QString &);
@@ -62,6 +64,7 @@ class Logger : public QObject
 		QFile m_logFile, m_fCommandsLog, m_fCommandsSqlLog;
 		LogLevel m_level = LogLevel::Info;
 		LogLevel m_consoleOutputLevel = LogLevel::Error;
+		bool m_consoleStderrOnly = false;
 		bool m_exitOnError = false;
 };
 

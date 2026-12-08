@@ -66,6 +66,11 @@ void Logger::setLogLevel(LogLevel level)
 /**
  * Sets the minimum log level for which messages will also be printed to the console.
  */
+void Logger::setConsoleStderrOnly(bool stderrOnly)
+{
+	m_consoleStderrOnly = stderrOnly;
+}
+
 void Logger::setConsoleOutputLevel(LogLevel level)
 {
 	m_consoleOutputLevel = level;
@@ -172,7 +177,7 @@ void Logger::log(const QString &message, LogLevel level)
 
 	// Print the message to the console
 	if (level >= m_consoleOutputLevel) {
-		if (level >= LogLevel::Warning) {
+		if (level >= LogLevel::Warning || m_consoleStderrOnly) {
 			qStdErr << strippedMsg << Qt::endl;
 		} else {
 			qStdOut << strippedMsg << Qt::endl;

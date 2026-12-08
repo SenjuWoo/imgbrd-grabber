@@ -35,6 +35,17 @@ You can set a source using the `-s` or `--sources` parameter, followed by the li
 ./grabber -c -s "danbooru.donmai.us gelbooru.com"
 ```
 
+`source list` prints the hosts a profile knows; `source list --json` prints them as a JSON array with each
+source's name, engine, APIs, whether it is selected and whether a login is set up (never the credentials).
+
+### Scripts and AI agents
+Add `-j` / `--json` to get JSON on stdout; log lines then go to stderr, even with `-d`. Exit codes are
+0 for success, 1 when there was nothing to do or an argument is missing, and 2 when an error stopped the run
+(the reason is the last `[Error]` line on stderr).
+
+Every package ships `agent-skill/grabber-cli/SKILL.md`, a self-contained guide an AI agent can load as a skill
+or read before driving the command line.
+
 
 ## Examples
 

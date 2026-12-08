@@ -10,6 +10,7 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
+#include <stdexcept>
 #include "cli.h"
 #include "cli-commands/download-images-cli-command.h"
 #include "cli-commands/get-details-cli-command.h"
@@ -102,8 +103,7 @@ int parseAndRunCliArgsV2(QCoreApplication *app, Profile *profile, bool defaultTo
 			return 0;
 		}
 
-		parser.showHelp();
-		return 1;
+		parser.showHelp(1);
 	}
 
 	// Actually run the command
@@ -111,7 +111,32 @@ int parseAndRunCliArgsV2(QCoreApplication *app, Profile *profile, bool defaultTo
 }
 
 
+bool usesCommandParser(const QStringList &arguments)
+{
+	for (int i = 1; i < arguments.size(); ++i) {
+		const QString &argument = arguments[i];
+		if (argument == QLatin1String("-c") || argument == QLatin1String("--cli")) {
+			continue;
+		}
+		return argument == QLatin1String("source") || argument == QLatin1String("source-registry");
+	}
+	return false;
+}
+
+static int runCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGui, QMap<QString, QString> &params, QStringList &positionalArgs);
+
 int parseAndRunCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGui, QMap<QString, QString> &params, QStringList &positionalArgs)
+{
+	// Without --ignore-error the first logged error ends the run by throwing. The message is already on
+	// stderr; uncaught, the throw ended the process as a crash (0xC0000409 on Windows) instead of an exit code.
+	try {
+		return runCliArgs(app, profile, defaultToGui, params, positionalArgs);
+	} catch (const std::exception &) {
+		return 2;
+	}
+}
+
+static int runCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGui, QMap<QString, QString> &params, QStringList &positionalArgs)
 {
 	QSettings *settings = profile->getSettings();
 	QString dPath = settings->value("Save/path", "").toString();
@@ -120,7 +145,7 @@ int parseAndRunCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGu
 	// Go through the new CLI for the various commands supported by it
 	const QStringList args = app->arguments();
 	bool guessUseCLI = (defaultToGui && (args.contains("-c") || args.contains("--cli"))) || (!defaultToGui && !args.contains("-g") && !args.contains("--gui"));
-	if (guessUseCLI && (args.contains("source") || args.contains("source-registry"))) {
+	if (guessUseCLI && usesCommandParser(args)) {
 		return parseAndRunCliArgsV2(app, profile, defaultToGui, params, positionalArgs);
 	}
 
@@ -207,6 +232,8 @@ int parseAndRunCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGu
 	#else
 		Logger::getInstance().setConsoleOutputLevel(verbose ? Logger::Debug : Logger::Error);
 	#endif
+	// Machine-readable output stays parseable with --debug: log lines go to stderr.
+	Logger::getInstance().setConsoleStderrOnly(parser.isSet(jsonOption));
 
 	// Stop here for GUI, but pass some information to the main window from the parser later
 	if (gui) {
@@ -382,8 +409,7 @@ int parseAndRunCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGu
 	}
 
 	if (cmd == nullptr || !cmd->validate()) {
-		parser.showHelp();
-		return 1;
+		parser.showHelp(1); // Nothing to do, or not enough to do it with: a failure for scripts.
 	}
 
 	int exitCode = cmd->execute();
