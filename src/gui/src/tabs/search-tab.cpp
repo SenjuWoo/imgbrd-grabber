@@ -1190,13 +1190,24 @@ void SearchTab::openImage(const QSharedPointer<Image> &image)
 		return;
 	}
 
+	// Next and previous in the viewer step through the tiles on screen: pictures hidden here (liked, "not
+	// interested", or merged into a better copy) are left out.
+	QList<QSharedPointer<Image>> shown;
+	shown.reserve(m_images.size());
+	for (const auto &candidate : std::as_const(m_images)) {
+		const ImagePreview *preview = m_boutons.value(candidate.data(), nullptr);
+		if (candidate == image || preview == nullptr || preview->container() == nullptr || !preview->container()->isHidden()) {
+			shown.append(candidate);
+		}
+	}
+
 	if (m_settings->value("Viewer/singleWindow", false).toBool() && !m_lastViewerWindow.isNull()) {
-		m_lastViewerWindow->reuse(m_images, image, image->parentSite());
+		m_lastViewerWindow->reuse(shown, image, image->parentSite());
 		m_lastViewerWindow->activateWindow();
 		return;
 	}
 
-	auto *viewer = new ViewerWindow(m_images, image, image->parentSite(), m_profile, m_parent, this);
+	auto *viewer = new ViewerWindow(shown, image, image->parentSite(), m_profile, m_parent, this);
 	connect(viewer, SIGNAL(linkClicked(QString)), this, SLOT(setTags(QString)));
 	connect(viewer, SIGNAL(poolClicked(int, QString)), m_parent, SLOT(addPoolTab(int, QString)));
 	viewer->show();

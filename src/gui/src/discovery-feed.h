@@ -77,7 +77,9 @@ class DiscoveryFeed : public QObject
 		 * Hides a picture. Without tags, all its tags count slightly against it; with tags, only those are
 		 * turned into "show less" (or "never show") preferences.
 		 */
-		void dismiss(const QString &key, const QStringList &tags = {}, bool never = false, const QSharedPointer<Image> &image = {});
+		void dismiss(const QString &key, const QStringList &tags = {}, bool never = false, const QSharedPointer<Image> &image = {}, bool persist = true);
+		/** Writes the state now: for callers that dismissed several pictures with `persist` false. */
+		void persist() const { saveState(); }
 		/** Whether a picture was hidden with "Not interested", here or in a search. */
 		bool isHidden(const QString &key) const;
 		/** True while a picture shown less than `tuning().seenHours` ago (or ever, with 0 hours) should stay out of the feed. */
@@ -105,7 +107,7 @@ class DiscoveryFeed : public QObject
 		struct Timing
 		{
 			int settle = 2500; // A round with results stops waiting for requests that have been out this long.
-			int round = 25000; // A round that got nothing at all gives up on its requests.
+			int round = 25000; // No round waits longer: requests still waited for are dropped and their sources rest.
 			int page = 45000; // No request may stay out longer, waited for or not.
 		};
 		void setTiming(const Timing &timing) { m_timing = timing; }
@@ -121,6 +123,8 @@ class DiscoveryFeed : public QObject
 			QJsonObject image;
 			QStringList penalized;
 			QString at;
+			// Tag preferences hiding the picture set, with the preference each tag had before (0: none).
+			QHash<QString, int> tuned;
 		};
 		struct Candidate
 		{
@@ -225,7 +229,10 @@ class DiscoveryFeed : public QObject
 		QHash<QString, DiscoveryFeedback> m_feedback;
 		QHash<QString, QStringList> m_shownQueries;
 		QSet<QString> m_credited;
-		QSet<QString> m_unsampleable;
+		// Source whose newest-posts listing failed -> epoch seconds until which it is not sampled again.
+		QHash<QString, qint64> m_unsampleable;
+		// The running round was started by an answer the previous round had let go of.
+		bool m_lateRound = false;
 		QList<QPair<QVector<float>, double>> m_visualSeeds;
 };
 

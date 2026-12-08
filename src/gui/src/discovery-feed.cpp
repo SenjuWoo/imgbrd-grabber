@@ -47,6 +47,8 @@ namespace
 	// Seconds a source that failed a batch request (rate limit, wall, outage) is left alone, so searches are
 	// not stuck behind its retries and the next batches spend their requests on sources that answer.
 	constexpr int SourceBackoff = 5 * 60;
+	// Seconds a source whose newest-posts listing failed is not sampled again.
+	constexpr int UnsampleableRest = 30 * 60;
 
 	// Share of each source's results and of each batch kept, by variety (familiar, balanced, adventurous).
 	double sourceShare(int variety) { return variety == TasteTuning::Familiar ? 0.5 : variety == TasteTuning::Adventurous ? 1.0 : 0.7; }
@@ -165,7 +167,12 @@ void DiscoveryFeed::loadState()
 			for (const auto &tag : record.value("penalized").toArray()) {
 				penalized.append(tag.toString());
 			}
-			m_hiddenRecords.insert(it.key(), {record.value("image").toObject(), penalized, record.value("at").toString()});
+			QHash<QString, int> tuned;
+			const auto tunedJson = record.value("tuned").toObject();
+			for (auto tag = tunedJson.constBegin(); tag != tunedJson.constEnd(); ++tag) {
+				tuned.insert(tag.key(), tag.value().toInt());
+			}
+			m_hiddenRecords.insert(it.key(), {record.value("image").toObject(), penalized, record.value("at").toString(), tuned});
 		}
 	}
 	const auto feedback = root.value("feedback").toObject();
@@ -191,13 +198,15 @@ bool DiscoveryFeed::isSeen(const QString &key) const
 int DiscoveryFeed::seenCount() const
 {
 	int count = 0;
+	const bool never = m_tuning.seenHours <= 0;
 	for (auto it = m_seen.constBegin(); it != m_seen.constEnd(); ++it) {
-		if (!it.key().startsWith(Md5Prefix)) {
+		// With "Never" the timed records are also in the permanent set, counted below.
+		if (!it.key().startsWith(Md5Prefix) && !(never && m_seenForever.contains(it.key()))) {
 			++count;
 		}
 	}
 	// The permanent set stores plain keys and md5 aliases together; aliases start with "md5:" too.
-	if (m_tuning.seenHours <= 0) {
+	if (never) {
 		for (auto it = m_seenForever.constBegin(); it != m_seenForever.constEnd(); ++it) {
 			if (!it->startsWith(Md5Prefix)) {
 				++count;
@@ -290,23 +299,20 @@ void DiscoveryFeed::pruneSeen()
 	// Past the window a picture may come back; with "never" nothing may come back at all.
 	const qint64 now = QDateTime::currentSecsSinceEpoch();
 	if (m_tuning.seenHours <= 0) {
-		// Move the timed records into the permanent set instead of letting the size cap forget them.
-		if (!m_seen.isEmpty()) {
-			QStringList moved;
-			moved.reserve(m_seen.size());
-			for (auto it = m_seen.constBegin(); it != m_seen.constEnd(); ++it) {
-				if (!m_seenForever.contains(it.key())) {
-					m_seenForever.insert(it.key());
-					moved.append(it.key());
-				}
+		// Copy the timed records into the permanent set, so the size cap below cannot make anything come back.
+		// The times stay too: switching back to a timed window must not bring back what was seen minutes ago.
+		QStringList moved;
+		for (auto it = m_seen.constBegin(); it != m_seen.constEnd(); ++it) {
+			if (!m_seenForever.contains(it.key())) {
+				m_seenForever.insert(it.key());
+				moved.append(it.key());
 			}
-			m_seen.clear();
-			appendSeenForever(moved);
 		}
-		return;
-	}
-	for (auto it = m_seen.begin(); it != m_seen.end();) {
-		it = *it + qint64(m_tuning.seenHours) * 3600 <= now ? m_seen.erase(it) : std::next(it);
+		appendSeenForever(moved);
+	} else {
+		for (auto it = m_seen.begin(); it != m_seen.end();) {
+			it = *it + qint64(m_tuning.seenHours) * 3600 <= now ? m_seen.erase(it) : std::next(it);
+		}
 	}
 	if (m_seen.size() > MaxSeen) {
 		QList<qint64> times = m_seen.values();
@@ -337,7 +343,15 @@ void DiscoveryFeed::saveState() const
 	}
 	QJsonObject records;
 	for (auto it = m_hiddenRecords.constBegin(); it != m_hiddenRecords.constEnd(); ++it) {
-		records.insert(it.key(), QJsonObject {{"image", it->image}, {"penalized", QJsonArray::fromStringList(it->penalized)}, {"at", it->at}});
+		QJsonObject record {{"image", it->image}, {"penalized", QJsonArray::fromStringList(it->penalized)}, {"at", it->at}};
+		if (!it->tuned.isEmpty()) {
+			QJsonObject tuned;
+			for (auto tag = it->tuned.constBegin(); tag != it->tuned.constEnd(); ++tag) {
+				tuned.insert(tag.key(), tag.value());
+			}
+			record.insert("tuned", tuned);
+		}
+		records.insert(it.key(), record);
 	}
 	QJsonObject seenAt;
 	for (auto it = m_seen.constBegin(); it != m_seen.constEnd(); ++it) {
@@ -450,7 +464,7 @@ QString DiscoveryFeed::neverShown(const QStringList &tags) const
 	return {};
 }
 
-void DiscoveryFeed::dismiss(const QString &key, const QStringList &tags, bool never, const QSharedPointer<Image> &picture)
+void DiscoveryFeed::dismiss(const QString &key, const QStringList &tags, bool never, const QSharedPointer<Image> &picture, bool persist)
 {
 	if (!m_hiddenSet.contains(key)) {
 		m_hidden.append(key);
@@ -475,10 +489,14 @@ void DiscoveryFeed::dismiss(const QString &key, const QStringList &tags, bool ne
 			}
 		}
 	}
-	// The user named what they do not want: only those tags are affected.
+	// The user named what they do not want: only those tags are affected. What each tag was before is kept,
+	// so showing the picture again from Hidden pictures takes the preference back too.
 	for (const QString &tag : tags) {
 		const QString name = TasteProfile::normalize(tag);
 		if (!name.isEmpty()) {
+			if (!record.tuned.contains(name)) {
+				record.tuned.insert(name, m_tuning.tags.value(name, 0));
+			}
 			m_tuning.tags.insert(name, never ? TasteTuning::Never : TasteTuning::Less);
 		}
 	}
@@ -497,7 +515,9 @@ void DiscoveryFeed::dismiss(const QString &key, const QStringList &tags, bool ne
 		m_feedback[tag].shown += 2;
 	}
 	m_tasteDirty = true;
-	saveState();
+	if (persist) {
+		saveState();
+	}
 }
 
 void DiscoveryFeed::resetDismissed()
@@ -546,7 +566,7 @@ void DiscoveryFeed::restore(const QStringList &keys)
 		const HiddenRecord record = m_hiddenRecords.value(key);
 		// With "Never" the key is in the permanent set instead, and would otherwise stay blocked.
 		QStringList forgotten {key};
-		const QString md5 = record.image.value("md5").toString();
+		const QString md5 = record.image.value("md5").toString().toLower();
 		if (!md5.isEmpty()) {
 			forgotten.append(Md5Prefix + md5);
 		}
@@ -563,7 +583,21 @@ void DiscoveryFeed::restore(const QStringList &keys)
 				m_dislikedTags.erase(it);
 			}
 		}
+		// A preference hiding this picture set is taken back, unless the user has changed that tag since.
+		for (auto tag = record.tuned.constBegin(); tag != record.tuned.constEnd(); ++tag) {
+			const int current = m_tuning.tags.value(tag.key(), 0);
+			if (current == TasteTuning::Never || current == TasteTuning::Less) {
+				if (tag.value() == 0) {
+					m_tuning.tags.remove(tag.key());
+				} else {
+					m_tuning.tags.insert(tag.key(), tag.value());
+				}
+			}
+		}
 		m_seen.remove(key);
+		if (!md5.isEmpty()) {
+			m_seen.remove(Md5Prefix + md5); // Another source's copy is recognized by this alias.
+		}
 		// Restored before the next batch flushed it: it must not be marked seen behind the user's back.
 		m_pendingSeen.removeIf([&key](const QPair<QString, QString> &pending) { return pending.first == key; });
 	}
@@ -631,6 +665,7 @@ void DiscoveryFeed::setPaused(bool paused)
 
 void DiscoveryFeed::beginRound()
 {
+	m_lateRound = false;
 	m_failedSources.clear();
 	m_batchEmitted = 0;
 	m_batchVisual = 0;
@@ -685,6 +720,7 @@ void DiscoveryFeed::restart()
 	}
 	m_exhausted.clear();
 	m_backoff.clear(); // A refresh is the user asking again now.
+	m_unsampleable.clear();
 	m_shown.clear();
 	m_shownQueries.clear();
 	m_shownFingerprints.clear();
@@ -775,7 +811,7 @@ void DiscoveryFeed::fetchMore()
 	QStringList sampleSources;
 	QStringList unsampled;
 	for (const QString &source : sources) {
-		if (m_unsampleable.contains(source)) {
+		if (m_unsampleable.value(source, 0) > QDateTime::currentSecsSinceEpoch()) {
 			continue;
 		}
 		// Every selected source is worth knowing: its frequencies tell which of its tags are distinctive,
@@ -828,7 +864,6 @@ void DiscoveryFeed::fetchMore()
 		asked.append(request);
 		connect(request, &Page::finishedLoading, this, [this](Page *result) { pageFinished(result, true); });
 		connect(request, &Page::failedLoading, this, [this](Page *result) { pageFinished(result, false); });
-		connect(request, &Page::httpsRedirect, this, [this](Page *result) { pageFinished(result, false); });
 		// The last resort for a request nothing waits for any more: it cannot stay out forever.
 		QTimer::singleShot(m_timing.page, request, [this, request]() {
 			if (m_pages.contains(request)) {
@@ -878,7 +913,9 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 	if (!success) {
 		restSource(website, page->site()->name());
 		if (queryTags.isEmpty()) {
-			m_unsampleable.insert(website); // Do not spend every batch on a source that refuses anonymous listings.
+			// Do not spend every batch on a source that refuses anonymous listings; a failure can also be momentary
+			// (a 429, a dropped connection), so its listing is tried again after a while, not never this session.
+			m_unsampleable.insert(website, QDateTime::currentSecsSinceEpoch() + UnsampleableRest);
 		}
 	} else {
 		const auto &images = page->images();
@@ -952,6 +989,7 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 		// An answer no round was waiting for any more: its pictures get a short round of their own.
 		log(QStringLiteral("Discover: late answer from %1, %2 picture(s) to check").arg(website).arg(found.size()), Logger::Info);
 		beginRound();
+		m_lateRound = true;
 		counts = true;
 	}
 	m_roundFinished += counts ? 1 : 0;
@@ -1150,7 +1188,7 @@ void DiscoveryFeed::emitGroup(int group, bool force)
 
 void DiscoveryFeed::finishIfIdle()
 {
-	if (!m_busy || !m_groups.isEmpty()) {
+	if (!m_busy) {
 		return;
 	}
 	// One slow source must not hold the whole feed (it used to: every tenth batch waited 5 to 25 s for a
@@ -1167,7 +1205,9 @@ void DiscoveryFeed::finishIfIdle()
 			}
 		}
 	}
-	if (m_pages.size() == m_detached.size()) {
+	// Requests are let go of even while previews are still loading, so a round that runs into its time limit
+	// on a slow preview does not also drop (and rest) sources that were merely slow.
+	if (m_groups.isEmpty() && m_pages.size() == m_detached.size()) {
 		finishBatch();
 	}
 }
@@ -1189,9 +1229,10 @@ void DiscoveryFeed::finishBatch(End end)
 	const bool interrupted = end == End::Interrupted;
 	m_timeout->stop();
 	m_pulse->stop();
-	if (interrupted) {
-		// Leaving Discover mid-batch (every start does: the saved tab opens two seconds in) must not use up
-		// the pages that were asked for but never shown. They are asked again when Discover is back.
+	if (end != End::Done) {
+		// Leaving Discover mid-batch (every start does: the saved tab opens two seconds in), or a round that ran
+		// out of time on a preview, must not use up the pages that were asked for but never shown. They are asked
+		// again later.
 		QSet<QString> unfinished;
 		for (const auto &candidate : std::as_const(m_candidates)) {
 			if (!candidate.done && !candidate.dropped) {
@@ -1235,7 +1276,10 @@ void DiscoveryFeed::finishBatch(End end)
 
 	const QString visual = m_encoder == nullptr ? QStringLiteral("off") : (m_visualSeeds.isEmpty() ? QStringLiteral("on, but no rated Library picture is indexed") : QStringLiteral("on, %1 rated Library pictures").arg(m_visualSeeds.size()));
 	log(QStringLiteral("Discover: batch %1 showed %2 pictures, %3 ranked by look too (local AI %4)").arg(m_batch).arg(m_batchEmitted).arg(m_batchVisual).arg(visual), Logger::Info);
-	QString status = m_batchEmitted == 0 && !interrupted ? tr("No new pictures in this batch.") + ' ' + repeatHint() : QString();
+	// A round that only showed a late answer was not asked for: an empty one says nothing about the feed.
+	const bool late = m_lateRound;
+	m_lateRound = false;
+	QString status = m_batchEmitted == 0 && !interrupted && !late ? tr("No new pictures in this batch.") + ' ' + repeatHint() : QString();
 	if (!m_failedSources.isEmpty()) {
 		status += (status.isEmpty() ? QString() : QStringLiteral(" ")) + tr("%1 did not respond.").arg(m_failedSources.join(", "));
 	}
@@ -1243,7 +1287,7 @@ void DiscoveryFeed::finishBatch(End end)
 	emit statusChanged(status);
 	if (m_batchEmitted > 0) {
 		m_emptyBatches = 0;
-	} else if (!interrupted && !m_paused && ++m_emptyBatches < 3 && hasAnswerableSource()) {
+	} else if (!interrupted && !late && !m_paused && ++m_emptyBatches < 3 && hasAnswerableSource()) {
 		// Everything was filtered out: try other topics. A source that failed rests for a few minutes and is
 		// skipped by the next batch, so it is not hammered, and it no longer stops the sources that answer.
 		QTimer::singleShot(0, this, &DiscoveryFeed::fetchMore);
