@@ -172,3 +172,35 @@ TEST_CASE("Schema one upgrade backs up and preserves the existing Library", "[li
 	}
 	QSqlDatabase::removeDatabase("import-backup-fixture");
 }
+
+TEST_CASE("Merging a local import into another picture keeps what the import brought", "[library][import]")
+{
+	QTemporaryDir directory;
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = profile->getSites().value("danbooru.donmai.us");
+	REQUIRE(site != nullptr);
+	QImage picture(200, 120, QImage::Format_RGB32);
+	picture.fill(Qt::darkGreen);
+	const QString file = directory.filePath("import.png");
+	REQUIRE(picture.save(file));
+	QFile tags(directory.filePath("import.txt"));
+	REQUIRE(tags.open(QIODevice::WriteOnly));
+	REQUIRE(tags.write("imported_only_tag") > 0);
+	tags.close();
+	LibraryStore store(directory.filePath("merge-local.sqlite"));
+	REQUIRE(store.isReady());
+	const QString local = store.saveLocalImage(LibraryImporter::inspect(file));
+	REQUIRE(!local.isEmpty());
+	REQUIRE(store.entry(local).tags().contains("imported_only_tag"));
+	Image remote(site, {{ "id", "77" }, { "md5", QString(32, '7') }, { "file_url", "https://cdn.test/77.png" }}, profile.data());
+	const QString kept = store.saveImage(remote);
+	REQUIRE(!kept.isEmpty());
+	REQUIRE(kept != local);
+
+	REQUIRE(store.mergeImages(kept, local));
+	REQUIRE_FALSE(store.contains(local));
+	const auto entry = store.entry(kept);
+	REQUIRE(entry.tags().contains("imported_only_tag"));
+	REQUIRE(!entry.image.value("local_import").toObject().value("sha256").toString().isEmpty());
+	REQUIRE(entry.localPaths.size() == 1);
+}

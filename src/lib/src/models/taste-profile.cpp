@@ -853,14 +853,16 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 		QHash<QString, double> sites;
 		const QStringList names = group(name);
 		for (const QString &member : names) {
-			for (auto it = m_sites.value(member).constBegin(); it != m_sites.value(member).constEnd(); ++it) {
+			const auto siteCounts = m_sites.value(member); // One copy: begin and end must come from the same hash.
+			for (auto it = siteCounts.constBegin(); it != siteCounts.constEnd(); ++it) {
 				if (selected.contains(it.key())) {
 					sites[it.key()] += it.value();
 				}
 			}
 		}
 		for (const QString &member : names) {
-			for (auto it = m_variantShares.value(member).constBegin(); it != m_variantShares.value(member).constEnd(); ++it) {
+			const auto shares = m_variantShares.value(member); // One copy: begin and end must come from the same hash.
+			for (auto it = shares.constBegin(); it != shares.constEnd(); ++it) {
 				if (selected.contains(it.key()) && !sites.contains(it.key())) {
 					sites.insert(it.key(), 0.5);
 				}
@@ -930,7 +932,8 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 		const double pairChance = pick.second ? 0.4 : (crossSiteType(tag.type) ? 0.35 : 0.75);
 		if (rng.generateDouble() < pairChance) {
 			QHash<QString, double> partners;
-			for (auto it = m_cooccurrences.value(primary).constBegin(); it != m_cooccurrences.value(primary).constEnd(); ++it) {
+			const auto cooccurring = m_cooccurrences.value(primary); // One copy: begin and end must come from the same hash.
+			for (auto it = cooccurring.constBegin(); it != cooccurring.constEnd(); ++it) {
 				const auto partner = m_tags.value(it.key());
 				// Partners must exist on the chosen source so both tags share one vocabulary.
 				if (partner.weight > 0.05 && partner.name != searched && !isGeneric(partner.name) && queryable(partner.name) && m_sites.value(partner.name).contains(website)

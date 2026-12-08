@@ -108,6 +108,7 @@ class LibraryStore : public QObject
 		QString resolvedPath(const QString &path) const;
 		void loadRatedIndex();
 		bool mergeRows(const QString &into, const QString &from);
+		static QJsonObject foldLocalImport(QJsonObject local, const QJsonObject &other);
 		void loadVisualIndex();
 		QSet<QString> m_ratedKeys;
 		QSet<QString> m_ratedMd5s;

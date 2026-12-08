@@ -102,6 +102,7 @@ void ImageDownloader::setBlacklist(Blacklist *blacklist)
 
 void ImageDownloader::save()
 {
+	m_aborted = false;
 	// Try to build a path first if we don't need tags for the filename, to check for the "same dir" MD5 setting
 	const int filenameTagLevel = m_filename.needExactTags(m_image->parentSite(), m_profile->getSettings());
 	const bool filenameNeedExactTags = filenameTagLevel == 2 || (filenameTagLevel == 1 && m_image->hasUnknownTag());
@@ -205,6 +206,7 @@ int ImageDownloader::needExactTags(QSettings *settings) const
 
 void ImageDownloader::abort()
 {
+	m_aborted = true;
 	m_image->abortTags();
 	if (m_reply != nullptr && m_reply->isRunning()) {
 		m_reply->abort();
@@ -301,6 +303,9 @@ void ImageDownloader::loadedSave(Image::LoadTagsResult result)
 
 void ImageDownloader::loadImage(bool rateLimit)
 {
+	if (m_aborted) {
+		return;
+	}
 	connect(&m_fileDownloader, &FileDownloader::success, this, &ImageDownloader::success, Qt::UniqueConnection);
 	connect(&m_fileDownloader, &FileDownloader::networkError, this, &ImageDownloader::networkError, Qt::UniqueConnection);
 	connect(&m_fileDownloader, &FileDownloader::writeError, this, &ImageDownloader::writeError, Qt::UniqueConnection);
@@ -432,6 +437,9 @@ void ImageDownloader::networkError(NetworkReply::NetworkError error, const QStri
 void ImageDownloader::detailsAfterNotFound(Image::LoadTagsResult result)
 {
 	disconnect(m_image.data(), &Image::finishedLoadingTags, this, &ImageDownloader::detailsAfterNotFound);
+	if (m_aborted) {
+		return;
+	}
 	const QUrl url = m_image->url(currentSize());
 	if (result == Image::LoadTagsResult::Ok && !url.isEmpty() && url != m_url) {
 		log(QStringLiteral("Found the actual file on the post page: `%1`").arg(url.toString()), Logger::Info);

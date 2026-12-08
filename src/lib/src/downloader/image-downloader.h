@@ -81,6 +81,8 @@ class ImageDownloader : public QObject
 		int m_rateLimitRetries = 0;
 		int m_transientRetries = 0;
 		bool m_triedDetails = false;
+		// Set by abort(): a pending retry or a post-page lookup must not start a download nobody wants any more.
+		bool m_aborted = false;
 };
 
 #endif // IMAGE_DOWNLOADER_H

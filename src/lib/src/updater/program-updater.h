@@ -46,6 +46,7 @@ class ProgramUpdater : public Updater
 		QByteArray m_source;
 		QString m_newVersion;
 		QString m_updateFilename;
+		qint64 m_updateSize = 0;
 };
 
 #endif // PROGRAM_UPDATER_H

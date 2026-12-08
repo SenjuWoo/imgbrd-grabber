@@ -165,7 +165,7 @@ TEST_CASE("Reloading an empty page stays terminal and does not hang")
 	CustomNetworkAccessManager::NextFiles.clear();
 }
 
-TEST_CASE("An empty page followed by a failed fallback is not a confirmed empty search")
+TEST_CASE("An empty answer from a readable API is the result and later APIs are not asked")
 {
 	setupSource("Danbooru (2.0)");
 	setupSite("Danbooru (2.0)", "danbooru.donmai.us");
@@ -178,7 +178,8 @@ TEST_CASE("An empty page followed by a failed fallback is not a confirmed empty 
 	REQUIRE(xml.open());
 	REQUIRE(xml.write(R"(<?xml version="1.0" encoding="UTF-8"?><posts type="array"></posts>)") > 0);
 	xml.flush();
-	// Not JSON at all: the second API fails after the first one answered with nothing.
+	// What the next APIs would answer if they were asked: a broken body and a blocked page (e621's Html
+	// fallback met a Cloudflare wall and turned every empty search into an error).
 	QTemporaryFile broken;
 	REQUIRE(broken.open());
 	REQUIRE(broken.write(R"({ this is not json )") > 0);
@@ -197,12 +198,47 @@ TEST_CASE("An empty page followed by a failed fallback is not a confirmed empty 
 	QSignalSpy finished(&page, &Page::finishedLoading);
 	QSignalSpy failed(&page, &Page::failedLoading);
 	page.load();
-	// One source said nothing and another could not be read, so "no results" would be a claim nobody made.
-	if (failed.isEmpty()) {
-		REQUIRE(failed.wait());
+	if (finished.isEmpty()) {
+		REQUIRE(finished.wait());
 	}
-	REQUIRE(finished.count() == 0);
-	REQUIRE(!page.errors().isEmpty());
+	REQUIRE(failed.count() == 0);
+	REQUIRE(page.images().isEmpty());
+	// Only the first API was asked.
+	REQUIRE(CustomNetworkAccessManager::NextFiles.count() == 2);
+	CustomNetworkAccessManager::NextFiles.clear();
+}
+
+TEST_CASE("A readable empty answer after an unreadable API is still an empty search")
+{
+	setupSource("Danbooru (2.0)");
+	setupSite("Danbooru (2.0)", "danbooru.donmai.us");
+	const QScopedPointer<Profile> profile(makeProfile());
+	auto *site = profile->getSites().value("danbooru.donmai.us");
+	REQUIRE(site != nullptr);
+	site->setAutoLogin(false);
+
+	QTemporaryFile broken;
+	REQUIRE(broken.open());
+	REQUIRE(broken.write(R"(<?xml this is not xml)") > 0);
+	broken.flush();
+	QTemporaryFile json;
+	REQUIRE(json.open());
+	REQUIRE(json.write(R"([])") > 0);
+	json.flush();
+
+	CustomNetworkAccessManager::NextFiles.clear();
+	CustomNetworkAccessManager::NextFiles.enqueue(broken.fileName());
+	CustomNetworkAccessManager::NextFiles.enqueue(json.fileName());
+
+	Page page(profile.data(), site, {site}, QStringList{"painted_egg"});
+	QSignalSpy finished(&page, &Page::finishedLoading);
+	QSignalSpy failed(&page, &Page::failedLoading);
+	page.load();
+	if (finished.isEmpty() && failed.isEmpty()) {
+		REQUIRE(finished.wait());
+	}
+	REQUIRE(failed.count() == 0);
+	REQUIRE(finished.count() == 1);
 	CustomNetworkAccessManager::NextFiles.clear();
 }
 
@@ -324,8 +360,10 @@ TEST_CASE("An API that refuses anonymous requests is skipped by later pages")
 	QSignalSpy failed(&page, &Page::failedLoading);
 	page.load();
 	if (finished.isEmpty() && failed.isEmpty()) {
-		REQUIRE(failed.wait());
+		REQUIRE(finished.wait());
 	}
+	// The refusal says nothing about the search; the next API's readable empty answer is the result.
+	REQUIRE(failed.count() == 0);
 
 	// The refused API is no longer offered, so the next page does not spend a request on it.
 	const QList<Api*> later = site->getLoggedInApis();

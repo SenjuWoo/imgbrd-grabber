@@ -208,13 +208,23 @@ bool saveBackup(Profile *profile, const QString &filePath)
 		it = it.value().endsWith(QLatin1String("story-key.dat")) ? zipFiles.erase(it) : std::next(it);
 	}
 
+	// A Library that cannot be opened is left out (its media files are still plain files and are kept), so
+	// settings, favorites and history can still be backed up: "the Library is damaged, restore a backup"
+	// must never also mean "and no backup can be made".
 	QTemporaryDir librarySnapshot;
-	if (!librarySnapshot.isValid() || !profile->library()->backupTo(librarySnapshot.filePath("library.sqlite"))
-		|| !backupDirectoryFiles(profile->getPath() + "/library-media", "library-media/", zipFiles)) {
-		log("Could not snapshot the Library for backup", Logger::Error);
+	auto *library = profile->library();
+	if (!backupDirectoryFiles(profile->getPath() + "/library-media", "library-media/", zipFiles)) {
+		log("Could not list the Library media for backup", Logger::Error);
 		return false;
 	}
-	zipFiles.insert(librarySnapshot.filePath("library.sqlite"), "library.sqlite");
+	if (!library->isReady()) {
+		log("Backup: the Library could not be opened (" + library->lastError() + "); it is left out of this backup", Logger::Warning);
+	} else if (!librarySnapshot.isValid() || !library->backupTo(librarySnapshot.filePath("library.sqlite"))) {
+		log("Could not snapshot the Library for backup", Logger::Error);
+		return false;
+	} else {
+		zipFiles.insert(librarySnapshot.filePath("library.sqlite"), "library.sqlite");
+	}
 
 	// Close SQLite connections while copying files
 	auto *md5Database = qobject_cast<Md5DatabaseSqlite*>(profile->md5Database());
