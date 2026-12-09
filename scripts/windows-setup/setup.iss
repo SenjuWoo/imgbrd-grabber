@@ -103,8 +103,9 @@ Source: "{#OpenSSLDir}\libcrypto-3.dll";        DestDir: "{app}"; Flags: ignorev
 Source: "{#OpenSSLDir}\libcrypto-3-x64.dll";    DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#OpenSSLDir}\libssl-3.dll";           DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#OpenSSLDir}\libssl-3-x64.dll";       DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#QtDir}\D3Dcompiler_47.dll";          DestDir: "{app}"; Flags: ignoreversion
-Source: "{#QtDir}\opengl32sw.dll";              DestDir: "{app}"; Flags: ignoreversion
+; Qt 6.12 no longer ships these two; Windows 10+ has d3dcompiler_47.dll, and software OpenGL is only a fallback.
+Source: "{#QtDir}\D3Dcompiler_47.dll";          DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#QtDir}\opengl32sw.dll";              DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MySQLDir}\libmysql.dll";             DestDir: "{app}"; Flags: ignoreversion
 Source: "{#QtLib}\qscintilla2_qt6.dll";         DestDir: "{app}"; Flags: ignoreversion
 Source: "{#QtDir}\Qt6Concurrent.dll";           DestDir: "{app}"; Flags: ignoreversion
