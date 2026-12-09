@@ -23,6 +23,7 @@ Release notes of Grabber Woo Edit, newest first. Upstream history: [Bionus/imgbr
 ### Changed
 - Built with Qt 6.12.1 (Qt 6.11 is out of support).
 - CI publishes the package and installer only after the package tests pass.
+- CI does less wasted work: a fork no longer rebuilds on its release tag or runs upstream's coverage and source-package jobs, a pull-request branch is built once instead of twice, CodeQL runs once per push (monthly rescan instead of weekly), every job has a time limit, the Windows build uses all four runner cores, and action updates arrive as one monthly grouped PR.
 - The release history moved from the README to this file.
 
 ## 7.22.7

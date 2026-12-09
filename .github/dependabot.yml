@@ -4,5 +4,10 @@ updates:
   - package-ecosystem: "github-actions"
     target-branch: "develop"
     directory: "/"
+    # One grouped PR a month instead of one PR (and one full build) per action; security updates still come at once.
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
