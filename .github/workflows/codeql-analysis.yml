@@ -3,16 +3,24 @@ name: "CodeQL"
 on:
   push:
     branches: [master, develop]
+    paths-ignore: ['docs/**', '**.md']
   pull_request:
     branches: [master, develop]
+    paths-ignore: ['docs/**', '**.md']
   workflow_dispatch:
+  # Pushes are scanned already; a monthly rescan picks up new queries for unchanged code.
   schedule:
-    - cron: '30 15 * * 4'
+    - cron: '30 15 1 * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read

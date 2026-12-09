@@ -15,6 +15,8 @@ permissions:
 jobs:
   sources:
     name: Sources
+    # The package is only uploaded upstream; building it on a fork produces an unused artifact.
+    if: github.repository == 'Bionus/imgbrd-grabber'
     runs-on: ubuntu-latest
 
     steps:
