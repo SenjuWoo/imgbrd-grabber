@@ -361,6 +361,57 @@ void DiscoveryFeed::resetSeen()
 	emit statusChanged(tr("Discover forgot every picture it showed; the feed starts fresh."));
 }
 
+int DiscoveryFeed::resetTagPreferences()
+{
+	// The old tag-only engine rewarded piling up More and Less; a visual-first feed does better when the
+	// preferences it inherited go back to Auto. Never is a hard block the user set on purpose, so it stays.
+	int cleared = 0;
+	for (auto it = m_tuning.tags.begin(); it != m_tuning.tags.end();) {
+		if (it.value() == TasteTuning::Never) {
+			++it;
+			continue;
+		}
+		it = m_tuning.tags.erase(it);
+		++cleared;
+	}
+	m_tasteDirty = true;
+	saveState();
+	emit statusChanged(cleared > 0
+		? tr("%n tag preference(s) went back to Auto; tags you set to Never stay blocked.", "", cleared)
+		: tr("No tag preference was left to reset; tags you set to Never stay blocked."));
+	return cleared;
+}
+
+int DiscoveryFeed::resetTaste()
+{
+	// A fresh start for the taste: the sampled source frequencies, the click-through counts and the
+	// penalties hiding taught are what the new visual engine has to compete with, so they go. Explicit
+	// dislikes (Less, Never) and the Library ratings stay: those are the user's own statements.
+	int cleared = 0;
+	for (auto it = m_tuning.tags.begin(); it != m_tuning.tags.end();) {
+		if (it.value() == TasteTuning::Never || it.value() == TasteTuning::Less) {
+			++it;
+			continue;
+		}
+		it = m_tuning.tags.erase(it);
+		++cleared;
+	}
+	m_background = TagBackground();
+	m_backgroundChanged = false;
+	m_feedback.clear();
+	m_tagFeedback.clear();
+	m_dislikedTags.clear();
+	for (auto &record : m_hiddenRecords) {
+		record.penalized.clear();
+		record.tuned.clear();
+	}
+	m_visualModel.clearNegatives();
+	m_tasteDirty = true;
+	saveState();
+	emit statusChanged(tr("Discover started the taste over; tags you marked Less or Never stay, and your Library ratings are untouched."));
+	return cleared;
+}
+
 void DiscoveryFeed::pruneSeen()
 {
 	// Past the window a picture may come back; with "never" nothing may come back at all.

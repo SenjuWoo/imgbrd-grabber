@@ -55,7 +55,6 @@ DiscoverTasteDialog::DiscoverTasteDialog(DiscoveryFeed *feed, QWidget *parent)
 	setObjectName("discoverTasteDialog");
 	setWindowTitle(tr("Your Discover taste"));
 	resize(820, 760);
-	const auto &taste = feed->taste();
 	const auto &tuning = feed->tuning();
 	auto *layout = new QVBoxLayout(this);
 
@@ -71,22 +70,12 @@ DiscoverTasteDialog::DiscoverTasteDialog(DiscoveryFeed *feed, QWidget *parent)
 	how->setWordWrap(true);
 	layout->addWidget(how);
 
-	double sampled = 0;
-	int sampledSources = 0;
-	for (auto it = taste.siteWeights().constBegin(); it != taste.siteWeights().constEnd(); ++it) {
-		const double posts = feed->background().posts(it.key());
-		sampled += posts;
-		sampledSources += posts > 0 ? 1 : 0;
-	}
-	auto *stats = new QLabel(tr("Learned from %n favorite(s)", "", taste.favorites()) + tr(" and %n like(s)", "", taste.likes())
-		+ tr(" · %1 posts sampled on %n source(s)", "", sampledSources).arg(int(sampled))
-		+ " · " + (feed->visualActive() ? tr("Visual matching on: a local model also compares how each picture looks with your favorites")
-			: feed->visualEnabled() ? tr("Visual matching is on but has no indexed favorites yet (⋯ → Update visual index)")
-			: tr("Visual matching off: turn on Smart visual matching in Discover's ⋯ menu so it also compares how pictures look")), this);
-	stats->setObjectName("discoverStats");
-	stats->setWordWrap(true);
+	m_stats = new QLabel(this);
+	m_stats->setObjectName("discoverStats");
+	m_stats->setWordWrap(true);
+	updateStats();
 	auto *statsRow = new QHBoxLayout;
-	statsRow->addWidget(stats, 1);
+	statsRow->addWidget(m_stats, 1);
 	auto *hidden = new QPushButton(tr("Hidden pictures (%1)…").arg(feed->dismissedCount()), this);
 	hidden->setObjectName("discoverShowHidden");
 	hidden->setToolTip(tr("See and restore pictures you marked Not interested"));
@@ -138,6 +127,40 @@ DiscoverTasteDialog::DiscoverTasteDialog(DiscoveryFeed *feed, QWidget *parent)
 		}
 	});
 	form->addRow(QString(), forget);
+	auto *startOver = new QHBoxLayout;
+	startOver->addWidget(new QLabel(tr("Start over:"), this));
+	auto *resetPreferences = new QPushButton(tr("Reset tag preferences…"), this);
+	resetPreferences->setObjectName("discoverResetPreferences");
+	resetPreferences->setToolTip(tr("Puts every tag back to Auto so the look of your pictures decides again. "
+		"Tags you set to Never stay blocked."));
+	connect(resetPreferences, &QPushButton::clicked, this, [this]() {
+		const QString question = tr("Put every tag back to Auto?\n\n"
+			"Tags you set to More, Less or Neutral go back to Auto, so the learned taste and the look of your pictures decide again. "
+			"Tags you set to Never stay blocked, and what Discover learned from your Library stays.");
+		if (QMessageBox::question(this, tr("Discover"), question) != QMessageBox::Yes) {
+			return;
+		}
+		m_feed->resetTagPreferences();
+		rebuildRows();
+	});
+	startOver->addWidget(resetPreferences);
+	auto *resetTaste = new QPushButton(tr("Reset taste…"), this);
+	resetTaste->setObjectName("discoverResetTaste");
+	resetTaste->setToolTip(tr("Starts the taste over: forgets the tags sampled from your sources, how often its searches "
+		"were rated, and the visual dislikes hiding taught it. Tags you marked Less or Never stay."));
+	connect(resetTaste, &QPushButton::clicked, this, [this]() {
+		const QString question = tr("Start the taste over?\n\n"
+			"Discover forgets the tags sampled from your sources, how often its searches were rated, and the visual dislikes "
+			"hiding taught it. Tags you marked Less or Never stay, your focus and variety stay, and your Library ratings are untouched.");
+		if (QMessageBox::question(this, tr("Discover"), question) != QMessageBox::Yes) {
+			return;
+		}
+		m_feed->resetTaste();
+		rebuildRows();
+	});
+	startOver->addWidget(resetTaste);
+	startOver->addStretch(1);
+	form->addRow(QString(), startOver);
 	layout->addLayout(form);
 	connect(m_variety, &QComboBox::currentIndexChanged, this, &DiscoverTasteDialog::updateVariety);
 	updateVariety();
@@ -155,23 +178,7 @@ DiscoverTasteDialog::DiscoverTasteDialog(DiscoveryFeed *feed, QWidget *parent)
 	}
 	m_tags->horizontalHeader()->setMinimumSectionSize(60);
 	layout->addWidget(m_tags, 1);
-	QSet<QString> added;
-	for (const auto &tag : taste.topTags(60)) {
-		addRow(tag, tuning.tags.value(tag.name, 0));
-		added.insert(tag.name);
-	}
-	for (auto it = tuning.tags.constBegin(); it != tuning.tags.constEnd(); ++it) {
-		if (!added.contains(it.key())) {
-			addRow({it.key(), {}, taste.weight(it.key()), 0}, it.value());
-			added.insert(it.key());
-		}
-	}
-	for (const auto &tag : taste.avoidedTags(25)) {
-		if (!added.contains(tag.name)) {
-			addRow(tag, 0);
-			added.insert(tag.name);
-		}
-	}
+	rebuildRows();
 
 	auto *addLayout = new QHBoxLayout;
 	m_newTag = new QLineEdit(this);
@@ -202,6 +209,48 @@ DiscoverTasteDialog::DiscoverTasteDialog(DiscoveryFeed *feed, QWidget *parent)
 	connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 	layout->addWidget(buttons);
+}
+
+void DiscoverTasteDialog::updateStats()
+{
+	const TasteProfile &taste = m_feed->taste();
+	double sampled = 0;
+	int sampledSources = 0;
+	for (auto it = taste.siteWeights().constBegin(); it != taste.siteWeights().constEnd(); ++it) {
+		const double posts = m_feed->background().posts(it.key());
+		sampled += posts;
+		sampledSources += posts > 0 ? 1 : 0;
+	}
+	m_stats->setText(tr("Learned from %n favorite(s)", "", taste.favorites()) + tr(" and %n like(s)", "", taste.likes())
+		+ tr(" · %1 posts sampled on %n source(s)", "", sampledSources).arg(int(sampled))
+		+ " · " + (m_feed->visualActive() ? tr("Visual matching on: a local model also compares how each picture looks with your favorites")
+			: m_feed->visualEnabled() ? tr("Visual matching is on but has no indexed favorites yet (⋯ → Update visual index)")
+			: tr("Visual matching off: turn on Smart visual matching in Discover's ⋯ menu so it also compares how pictures look")));
+}
+
+void DiscoverTasteDialog::rebuildRows()
+{
+	const TasteProfile &taste = m_feed->taste();
+	const TasteTuning tuning = m_feed->tuning();
+	m_tags->setRowCount(0);
+	QSet<QString> added;
+	for (const auto &tag : taste.topTags(60)) {
+		addRow(tag, tuning.tags.value(tag.name, 0));
+		added.insert(tag.name);
+	}
+	for (auto it = tuning.tags.constBegin(); it != tuning.tags.constEnd(); ++it) {
+		if (!added.contains(it.key())) {
+			addRow({it.key(), {}, taste.weight(it.key()), 0}, it.value());
+			added.insert(it.key());
+		}
+	}
+	for (const auto &tag : taste.avoidedTags(25)) {
+		if (!added.contains(tag.name)) {
+			addRow(tag, 0);
+			added.insert(tag.name);
+		}
+	}
+	updateStats();
 }
 
 void DiscoverTasteDialog::updateVariety()

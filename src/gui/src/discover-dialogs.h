@@ -32,6 +32,10 @@ class DiscoverTasteDialog : public QDialog
 
 	private:
 		void addRow(const TasteTag &tag, int preference);
+		/** Fills the tag table from what the feed knows now; a reset rewrites it in place. */
+		void rebuildRows();
+		/** Rewrites the "learned from ..." line, which a taste reset changes. */
+		void updateStats();
 		void addTag(int preference);
 		void updateVariety();
 
@@ -40,6 +44,7 @@ class DiscoverTasteDialog : public QDialog
 		QComboBox *m_variety;
 		QSpinBox *m_seenHours;
 		QLabel *m_varietyHint;
+		QLabel *m_stats;
 		QTableWidget *m_tags;
 		QLineEdit *m_newTag;
 };
