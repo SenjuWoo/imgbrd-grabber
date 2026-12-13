@@ -10,6 +10,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
+#include <algorithm>
 #include <utility>
 #include "functions.h"
 #include "logger.h"
@@ -159,6 +160,21 @@ void Site::loadConfig()
 	}
 	m_cookieJar->insertCookies(m_cookies);
 
+	// Restore remembered anonymous API refusals when credentials and source order are unchanged.
+	const QString credHash = authCredentialFingerprint();
+	const QString storedHash = m_settings->value("authRefusedCredHash").toString();
+	const QStringList refusedNames = m_settings->value("authRefusedApis").toStringList();
+	if (!refusedNames.isEmpty() && !storedHash.isEmpty() && storedHash == credHash) {
+		for (Api *api : std::as_const(m_apis)) {
+			if (refusedNames.contains(api->getName())) {
+				m_authRefused.insert(api);
+			}
+		}
+	} else if (m_settings->contains("authRefusedApis") || m_settings->contains("authRefusedCredHash")) {
+		m_settings->remove("authRefusedApis");
+		m_settings->remove("authRefusedCredHash");
+	}
+
 	// Tag database
 	delete m_tagDatabase;
 	m_tagDatabase = TagDatabaseFactory::Create(m_dir);
@@ -306,6 +322,14 @@ void Site::loginFinished(Login::Result result)
 {
 	const bool ok = result == Login::Result::Success;
 	m_loggedIn = ok ? LoginStatus::LoggedIn : LoginStatus::LoggedOut;
+	if (ok && m_settings != nullptr) {
+		m_authRefused.clear();
+		if (m_settings->contains("authRefusedApis") || m_settings->contains("authRefusedCredHash")) {
+			m_settings->remove("authRefusedApis");
+			m_settings->remove("authRefusedCredHash");
+			m_settings->sync();
+		}
+	}
 
 	log(QStringLiteral("[%1] Login finished: %2.").arg(m_url, ok ? "success" : "failure"));
 	emit loggedIn(this, ok ? LoginResult::Success : LoginResult::Error);
@@ -440,10 +464,62 @@ QList<Api *> Site::getLoggedInApis() const
 
 	return ret.isEmpty() ? refused : ret;
 }
+QString Site::authCredentialFingerprint() const
+{
+	if (m_settings == nullptr) {
+		return {};
+	}
+	QCryptographicHash hash(QCryptographicHash::Sha256);
+	auto addField = [&hash](const QString &k, const QString &v) {
+		hash.addData(k.toUtf8());
+		hash.addData("\0", 1);
+		hash.addData(v.toUtf8());
+		hash.addData("\n", 1);
+	};
+	addField("login/type", m_settings->value("login/type", "url").toString());
+	addField("sources/usedefault", m_settings->value("sources/usedefault", true).toString());
+	for (int i = 1; i <= 4; ++i) {
+		const QString key = QStringLiteral("sources/source_%1").arg(i);
+		addField(key, m_settings->value(key).toString());
+	}
+	QSet<QString> authKeys {"pseudo", "password", "apiKey", "userId", "cookie", "accessToken"};
+	if (m_auth != nullptr) {
+		for (const AuthSettingField &field : m_auth->settingFields()) {
+			authKeys.insert(field.id);
+		}
+	}
+	QStringList sortedAuth = authKeys.values();
+	std::sort(sortedAuth.begin(), sortedAuth.end());
+	for (const QString &id : sortedAuth) {
+		addField("auth/" + id, m_settings->value("auth/" + id).toString());
+	}
+	QStringList rawCookies;
+	for (const QNetworkCookie &cookie : m_cookies) {
+		rawCookies.append(QString::fromUtf8(cookie.toRawForm()));
+	}
+	std::sort(rawCookies.begin(), rawCookies.end());
+	for (const QString &c : rawCookies) {
+		addField("cookie", c);
+	}
+	return QString::fromLatin1(hash.result().toHex());
+}
+
 void Site::markAuthRefused(Api *api)
 {
 	if (api != nullptr && !m_authRefused.contains(api)) {
 		m_authRefused.insert(api);
+		if (m_settings != nullptr) {
+			QStringList names;
+			for (Api *refused : std::as_const(m_authRefused)) {
+				if (refused != nullptr) {
+					names.append(refused->getName());
+				}
+			}
+			std::sort(names.begin(), names.end());
+			m_settings->setValue("authRefusedApis", names, QStringList());
+			m_settings->setValue("authRefusedCredHash", authCredentialFingerprint(), QString());
+			m_settings->sync();
+		}
 		log(QStringLiteral("[%1] %2 needs an account or API key; later pages skip it. Add the credentials in the source's settings to use it.").arg(m_url, api->getName()), Logger::Warning);
 	}
 }

@@ -5,7 +5,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QImage>
 #include <QImageReader>
 #include <QLibrary>
 #include <QScopeGuard>
@@ -13,15 +12,19 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include "logger.h"
 #include "vendor/onnxruntime/onnxruntime_c_api.h"
+#if defined(Q_OS_WIN)
+	#include <dxgi.h>
+#endif
 
 namespace
 {
 	constexpr int ImageSize = 224;
-	constexpr int EmbeddingSize = 512;
-	constexpr int CoefficientBits = 22;
-	constexpr float Mean[] = {0.48145466f, 0.4578275f, 0.40821073f};
-	constexpr float Deviation[] = {0.26862954f, 0.26130258f, 0.27577711f};
+	constexpr int EmbeddingSize = 768;
+	constexpr float Mean[] = {0.5f, 0.5f, 0.5f};
+	constexpr float Deviation[] = {0.5f, 0.5f, 0.5f};
 
 	void fail(QString *error, const QString &message)
 	{
@@ -30,54 +33,84 @@ namespace
 		}
 	}
 
-	double cubic(double value)
-	{
-		value = std::abs(value);
-		if (value < 1.0) {
-			return ((1.5 * value - 2.5) * value) * value + 1.0;
+	#if defined(Q_OS_WIN)
+		struct HardwareAdapter
+		{
+			int index = -1;
+			QString name;
+		};
+
+		HardwareAdapter findHardwareDmlAdapter()
+		{
+			QLibrary dxgi(QStringLiteral("dxgi"));
+			if (!dxgi.load()) {
+				return {};
+			}
+			using CreateFactoryFn = HRESULT(WINAPI *)(REFIID, void **);
+			const auto createFactory = reinterpret_cast<CreateFactoryFn>(dxgi.resolve("CreateDXGIFactory1"));
+			if (!createFactory) {
+				return {};
+			}
+			IDXGIFactory1 *factory = nullptr;
+			if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || !factory) {
+				return {};
+			}
+			auto releaseFactory = qScopeGuard([&] { factory->Release(); });
+			HardwareAdapter best;
+			SIZE_T bestVram = 0;
+			IDXGIAdapter1 *adapter = nullptr;
+			for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
+				auto releaseAdapter = qScopeGuard([&] {
+				if (adapter) {
+					adapter->Release();
+					adapter = nullptr;
+				}
+			});
+				DXGI_ADAPTER_DESC1 desc {};
+				if (FAILED(adapter->GetDesc1(&desc))) {
+					continue;
+				}
+				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+					continue;
+				}
+				if (best.index < 0 || desc.DedicatedVideoMemory > bestVram) {
+					best.index = int(index);
+					best.name = QString::fromWCharArray(desc.Description).trimmed();
+					bestVram = desc.DedicatedVideoMemory;
+				}
+			}
+			return best;
 		}
-		return value < 2.0 ? ((-0.5 * value + 2.5) * value - 4.0) * value + 2.0 : 0.0;
+	#endif
+
+	bool isValidDimensions(const QSize &dimensions)
+	{
+		return dimensions.isValid() && dimensions.width() > 0 && dimensions.height() > 0
+			&& dimensions.width() <= 8192 && dimensions.height() <= 8192
+			&& qint64(dimensions.width()) * dimensions.height() <= 16 * 1024 * 1024;
 	}
 
-	struct Filter
+	QImage decodeThumbnail(const QByteArray &thumbnail, QString *error)
 	{
-		int start;
-		QVector<qint32> weights;
-	};
-
-	QVector<Filter> filters(int sourceSize, int destinationSize, int cropStart)
-	{
-		// Match Pillow's bicubic antialiasing and 22-bit byte-rounding convention.
-		const double scale = double(sourceSize) / destinationSize;
-		const double filterScale = std::max(1.0, scale);
-		const double support = 2.0 * filterScale;
-		QVector<Filter> result;
-		result.reserve(ImageSize);
-		for (int offset = 0; offset < ImageSize; ++offset) {
-			const double center = (double(cropStart) + offset + 0.5) * scale;
-			const int start = std::max(0, int(center - support + 0.5));
-			const int end = std::min(sourceSize, int(center + support + 0.5));
-			QVector<double> coefficients;
-			double total = 0.0;
-			for (int pixel = start; pixel < end; ++pixel) {
-				const double weight = cubic((pixel - center + 0.5) / filterScale);
-				coefficients.append(weight);
-				total += weight;
-			}
-			Filter filter{start, {}};
-			filter.weights.reserve(coefficients.size());
-			for (const double coefficient : coefficients) {
-				const double weight = coefficient / total * (1 << CoefficientBits);
-				filter.weights.append(qint32(weight + (weight < 0.0 ? -0.5 : 0.5)));
-			}
-			result.append(std::move(filter));
+		if (thumbnail.isEmpty() || thumbnail.size() > 16 * 1024 * 1024) {
+			fail(error, QStringLiteral("The cached preview is missing or too large for local AI."));
+			return {};
 		}
-		return result;
-	}
-
-	quint8 filteredByte(qint64 sum)
-	{
-		return quint8(std::clamp<qint64>(sum >> CoefficientBits, 0, 255));
+		QBuffer buffer;
+		buffer.setData(thumbnail);
+		buffer.open(QIODevice::ReadOnly);
+		QImageReader reader(&buffer);
+		const QSize dimensions = reader.size();
+		if (!isValidDimensions(dimensions)) {
+			fail(error, QStringLiteral("The cached preview has invalid or oversized dimensions."));
+			return {};
+		}
+		QImage image = reader.read();
+		if (image.isNull() || image.size() != dimensions) {
+			fail(error, QStringLiteral("The cached preview could not be decoded: %1").arg(reader.errorString()));
+			return {};
+		}
+		return image;
 	}
 }
 
@@ -88,6 +121,11 @@ struct LibraryImageEncoder::Impl
 	OrtEnv *environment = nullptr;
 	OrtSession *session = nullptr;
 	OrtMemoryInfo *memory = nullptr;
+	QByteArray inputName;
+	QByteArray outputName;
+	bool dynamicBatch = true;
+	QString provider;
+	QString providerDetail;
 
 	explicit Impl(const QString &directory)
 	{
@@ -123,6 +161,11 @@ struct LibraryImageEncoder::Impl
 		session = nullptr;
 		memory = nullptr;
 		environment = nullptr;
+		inputName.clear();
+		outputName.clear();
+		dynamicBatch = true;
+		provider.clear();
+		providerDetail.clear();
 	}
 
 	bool check(OrtStatus *status, QString *error) const
@@ -135,7 +178,7 @@ struct LibraryImageEncoder::Impl
 		return false;
 	}
 
-	bool validate(bool input, QString *error) const
+	bool validateInput(QString *error)
 	{
 		OrtAllocator *allocator = nullptr;
 		OrtTypeInfo *type = nullptr;
@@ -149,16 +192,16 @@ struct LibraryImageEncoder::Impl
 			}
 		});
 		size_t count = 0;
-		if (!check(input ? api->SessionGetInputCount(session, &count) : api->SessionGetOutputCount(session, &count), error)
+		if (!check(api->SessionGetInputCount(session, &count), error)
 			|| !check(api->GetAllocatorWithDefaultOptions(&allocator), error)) {
 			return false;
 		}
 		if (count != 1) {
-			fail(error, QStringLiteral("The local AI model has an unexpected tensor count."));
+			fail(error, QStringLiteral("The local AI model has an unexpected input tensor count."));
 			return false;
 		}
-		if (!check(input ? api->SessionGetInputName(session, 0, allocator, &name) : api->SessionGetOutputName(session, 0, allocator, &name), error)
-			|| !check(input ? api->SessionGetInputTypeInfo(session, 0, &type) : api->SessionGetOutputTypeInfo(session, 0, &type), error)) {
+		if (!check(api->SessionGetInputName(session, 0, allocator, &name), error)
+			|| !check(api->SessionGetInputTypeInfo(session, 0, &type), error)) {
 			return false;
 		}
 		const OrtTensorTypeAndShapeInfo *tensor = nullptr;
@@ -168,54 +211,266 @@ struct LibraryImageEncoder::Impl
 			|| !check(api->GetTensorElementType(tensor, &elementType), error)
 			|| !check(api->GetDimensionsCount(tensor, &dimensions), error)) {
 			if (!tensor) {
-				fail(error, QStringLiteral("The local AI model tensor type is invalid."));
+				fail(error, QStringLiteral("The local AI model input tensor type is invalid."));
 			}
 			return false;
 		}
-		const size_t expectedRank = input ? 4 : 2;
-		if (QByteArray(name) != (input ? "pixel_values" : "image_embeds")
-			|| elementType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || dimensions != expectedRank) {
-			fail(error, QStringLiteral("The local AI model has an unexpected tensor name, type or shape."));
+		const QByteArray input(name);
+		if (input != "pixel_values" || elementType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || dimensions != 4) {
+			fail(error, QStringLiteral("The local AI model has an unexpected input tensor name, type or shape."));
 			return false;
 		}
 		std::array<int64_t, 4> shape{};
 		if (!check(api->GetDimensions(tensor, shape.data(), dimensions), error)) {
 			return false;
 		}
-		const std::array<int64_t, 4> expected = input ? std::array<int64_t, 4>{1, 3, ImageSize, ImageSize} : std::array<int64_t, 4>{1, EmbeddingSize, 0, 0};
+		const std::array<int64_t, 4> expected {1, 3, ImageSize, ImageSize};
 		for (size_t index = 0; index < dimensions; ++index) {
 			if (shape[index] != -1 && shape[index] != expected[index]) {
-				fail(error, QStringLiteral("The local AI model has an incompatible tensor dimension."));
+				fail(error, QStringLiteral("The local AI model has an incompatible input tensor dimension."));
 				return false;
 			}
 		}
+		inputName = input;
+		dynamicBatch = (shape[0] == -1);
 		return true;
+	}
+
+	bool validateOutput(QString *error)
+	{
+		OrtAllocator *allocator = nullptr;
+		size_t count = 0;
+		if (!check(api->SessionGetOutputCount(session, &count), error)
+			|| !check(api->GetAllocatorWithDefaultOptions(&allocator), error)) {
+			return false;
+		}
+		if (count < 1) {
+			fail(error, QStringLiteral("The local AI model has no output tensors."));
+			return false;
+		}
+
+		// SigLIP 2 exports (last_hidden_state, pooler_output); prefer pooler_output or image_embeds of rank 2 [batch, 768].
+		QByteArray chosenName;
+		bool chosenDynamic = false;
+		for (size_t i = 0; i < count; ++i) {
+			OrtTypeInfo *type = nullptr;
+			char *name = nullptr;
+			auto cleanup = qScopeGuard([&] {
+				if (name && allocator) {
+					allocator->Free(allocator, name);
+				}
+				if (type) {
+					api->ReleaseTypeInfo(type);
+				}
+			});
+			if (!check(api->SessionGetOutputName(session, i, allocator, &name), error)
+				|| !check(api->SessionGetOutputTypeInfo(session, i, &type), error)) {
+				return false;
+			}
+			const OrtTensorTypeAndShapeInfo *tensor = nullptr;
+			ONNXTensorElementDataType elementType;
+			size_t dimensions = 0;
+			if (!check(api->CastTypeInfoToTensorInfo(type, &tensor), error) || !tensor
+				|| !check(api->GetTensorElementType(tensor, &elementType), error)
+				|| !check(api->GetDimensionsCount(tensor, &dimensions), error)) {
+				continue;
+			}
+			if (elementType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || dimensions != 2) {
+				continue;
+			}
+			std::array<int64_t, 2> shape{};
+			if (!check(api->GetDimensions(tensor, shape.data(), 2), error)) {
+				return false;
+			}
+			if (shape[1] != -1 && shape[1] != EmbeddingSize) {
+				continue;
+			}
+			const QByteArray candidate(name);
+			const bool isPreferred = (candidate == "pooler_output" || candidate == "image_embeds");
+			if (isPreferred || chosenName.isEmpty()) {
+				chosenName = candidate;
+				chosenDynamic = (shape[0] == -1);
+				if (isPreferred) {
+					break;
+				}
+			}
+		}
+		if (chosenName.isEmpty()) {
+			fail(error, QStringLiteral("The local AI model does not expose a compatible %1-dim float embedding output.").arg(EmbeddingSize));
+			return false;
+		}
+		outputName = chosenName;
+		dynamicBatch = dynamicBatch && chosenDynamic;
+		return true;
+	}
+
+	bool createSessionWithOptions(const QByteArray &bytes, bool tryDirectMl, QString *error)
+	{
+		OrtSessionOptions *options = nullptr;
+		auto cleanup = qScopeGuard([&] {
+			if (options) {
+				api->ReleaseSessionOptions(options);
+			}
+		});
+		if (!check(api->CreateSessionOptions(&options), error)
+			|| !check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), error)) {
+			return false;
+		}
+
+		if (tryDirectMl) {
+			#if defined(Q_OS_WIN)
+				const QString pref = qEnvironmentVariable("GRABBER_AI_DEVICE").trimmed().toLower();
+				HardwareAdapter adapter;
+				if (pref == QLatin1String("dml")) {
+					adapter = findHardwareDmlAdapter();
+					if (adapter.index < 0) {
+						adapter = {0, QStringLiteral("Default DirectML device")};
+					}
+				} else if (pref.isEmpty() || pref == QLatin1String("auto")) {
+					adapter = findHardwareDmlAdapter();
+				}
+				if (adapter.index >= 0) {
+					using AppendDmlFn = OrtStatus * (ORT_API_CALL *)(OrtSessionOptions *, int);
+					const auto appendDml = reinterpret_cast<AppendDmlFn>(runtime.resolve("OrtSessionOptionsAppendExecutionProvider_DML"));
+					if (appendDml != nullptr) {
+						QString dmlError;
+						if (check(api->DisableMemPattern(options), &dmlError)
+							&& check(appendDml(options, adapter.index), &dmlError)
+							&& check(api->CreateSessionFromArray(environment, bytes.constData(), size_t(bytes.size()), options, &session), &dmlError)) {
+							provider = QStringLiteral("DirectML");
+							providerDetail = adapter.name.isEmpty() ? QStringLiteral("DirectML GPU") : QStringLiteral("DirectML (%1)").arg(adapter.name);
+							return true;
+						}
+						if (session) {
+							api->ReleaseSession(session);
+							session = nullptr;
+						}
+						log(QStringLiteral("DirectML GPU initialization fell back to CPU: %1").arg(dmlError), Logger::Warning);
+						api->ReleaseSessionOptions(options);
+						options = nullptr;
+						if (!check(api->CreateSessionOptions(&options), error)
+							|| !check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), error)) {
+							return false;
+						}
+					}
+				}
+			#endif
+		}
+
+		if (!check(api->SetIntraOpNumThreads(options, std::clamp(QThread::idealThreadCount(), 1, 8)), error)
+			|| !check(api->SetInterOpNumThreads(options, 1), error)
+			|| !check(api->CreateSessionFromArray(environment, bytes.constData(), size_t(bytes.size()), options, &session), error)) {
+			return false;
+		}
+		provider = QStringLiteral("CPU");
+		providerDetail = QStringLiteral("CPU (%1 threads)").arg(std::clamp(QThread::idealThreadCount(), 1, 8));
+		return true;
+	}
+
+	QList<QVector<float>> runBatchRaw(const float *data, int batchSize, QString *error)
+	{
+		OrtValue *input = nullptr;
+		OrtValue *output = nullptr;
+		OrtTensorTypeAndShapeInfo *tensor = nullptr;
+		auto cleanup = qScopeGuard([&] {
+			if (tensor) {
+				api->ReleaseTensorTypeAndShapeInfo(tensor);
+			}
+			if (output) {
+				api->ReleaseValue(output);
+			}
+			if (input) {
+				api->ReleaseValue(input);
+			}
+		});
+		const int64_t inputShape[] = {batchSize, 3, ImageSize, ImageSize};
+		const char *inputNames[] = {inputName.constData()};
+		const char *outputNames[] = {outputName.constData()};
+		const size_t elementCount = size_t(batchSize) * 3 * ImageSize * ImageSize;
+		if (!check(api->CreateTensorWithDataAsOrtValue(memory, const_cast<float *>(data), elementCount * sizeof(float), inputShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input), error)
+			|| !check(api->Run(session, nullptr, inputNames, &input, 1, outputNames, 1, &output), error)
+			|| !check(api->GetTensorTypeAndShape(output, &tensor), error)) {
+			return {};
+		}
+		size_t rank = 0;
+		size_t elements = 0;
+		ONNXTensorElementDataType type;
+		if (!check(api->GetDimensionsCount(tensor, &rank), error)
+			|| !check(api->GetTensorElementType(tensor, &type), error)
+			|| !check(api->GetTensorShapeElementCount(tensor, &elements), error)) {
+			return {};
+		}
+		std::array<int64_t, 2> outputShape{};
+		if (rank != 2 || type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || elements != size_t(batchSize) * EmbeddingSize) {
+			fail(error, QStringLiteral("The local AI runtime returned an invalid embedding tensor."));
+			return {};
+		}
+		if (!check(api->GetDimensions(tensor, outputShape.data(), outputShape.size()), error)) {
+			return {};
+		}
+		void *raw = nullptr;
+		if (outputShape[0] != batchSize || outputShape[1] != EmbeddingSize || !check(api->GetTensorMutableData(output, &raw), error) || !raw) {
+			fail(error, QStringLiteral("The local AI runtime returned an invalid embedding shape."));
+			return {};
+		}
+		const auto floats = static_cast<const float *>(raw);
+		QList<QVector<float>> batchResult;
+		batchResult.reserve(batchSize);
+		for (int item = 0; item < batchSize; ++item) {
+			const float *row = floats + size_t(item) * EmbeddingSize;
+			double squaredNorm = 0.0;
+			bool finite = true;
+			for (int i = 0; i < EmbeddingSize; ++i) {
+				if (!std::isfinite(row[i])) {
+					finite = false;
+					break;
+				}
+				squaredNorm += double(row[i]) * row[i];
+			}
+			if (!finite || !std::isfinite(squaredNorm) || squaredNorm <= 1e-20) {
+				fail(error, QStringLiteral("The local AI runtime returned a non-finite or empty embedding."));
+				batchResult.append(QVector<float>{});
+				continue;
+			}
+			const double norm = std::sqrt(squaredNorm);
+			QVector<float> vector(EmbeddingSize);
+			for (int i = 0; i < EmbeddingSize; ++i) {
+				vector[i] = float(row[i] / norm);
+			}
+			batchResult.append(std::move(vector));
+		}
+		return batchResult;
 	}
 };
 
+int LibraryImageEncoder::embeddingSize()
+{
+	return EmbeddingSize;
+}
+
 QString LibraryImageEncoder::modelId()
 {
-	return QStringLiteral("clip-vit-base-patch32-uint8-v1");
+	return QStringLiteral("siglip2-base-patch16-224-uint8-v1");
 }
 
 QString LibraryImageEncoder::modelUrl()
 {
-	return QStringLiteral("https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/d15189d7028b43f1d3e65039190477f6af591c2a/onnx/vision_model_uint8.onnx");
+	return QStringLiteral("https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model_uint8.onnx");
 }
 
 QString LibraryImageEncoder::modelSha256()
 {
-	return QStringLiteral("b95448754a6ae56964ec80c570c80bb9863787ee85f51b664abed8c0e5f22a7a");
+	return QStringLiteral("5f2b401c1a4fc095702a5d45348e17ad46c4f87064085365b43c6e8eaa5c0070");
 }
 
 qint64 LibraryImageEncoder::modelSize()
 {
-	return 88648915;
+	return 94553333;
 }
 
 QString LibraryImageEncoder::modelPath(const QString &profileDirectory)
 {
-	return QDir(profileDirectory).absoluteFilePath(QStringLiteral("models/clip-vit-base-patch32-uint8.onnx"));
+	return QDir(profileDirectory).absoluteFilePath(QStringLiteral("models/siglip2-base-patch16-224-uint8.onnx"));
 }
 
 LibraryImageEncoder::LibraryImageEncoder(const QString &runtimeDirectory)
@@ -225,6 +480,11 @@ LibraryImageEncoder::LibraryImageEncoder(const QString &runtimeDirectory)
 LibraryImageEncoder::~LibraryImageEncoder() = default;
 
 bool LibraryImageEncoder::open(const QString &path, QString *error)
+{
+	return openVerified(path, modelSize(), modelSha256(), error);
+}
+
+bool LibraryImageEncoder::openVerified(const QString &path, qint64 expectedSize, const QString &expectedSha256, QString *error)
 {
 	if (error) {
 		error->clear();
@@ -239,17 +499,17 @@ bool LibraryImageEncoder::open(const QString &path, QString *error)
 		fail(error, QStringLiteral("The local AI model could not be opened: %1").arg(model.errorString()));
 		return false;
 	}
-	if (model.size() != modelSize()) {
+	if (model.size() != expectedSize) {
 		fail(error, QStringLiteral("The local AI model has an incorrect file size. Download it again."));
 		return false;
 	}
-	// Read a bounded snapshot; the session consumes these verified bytes rather than a replaceable path.
-	const QByteArray bytes = model.read(modelSize() + 1);
-	if (bytes.size() != modelSize()) {
+	// Read a bounded snapshot; the session consumes verified bytes rather than a replaceable path.
+	const QByteArray bytes = model.read(expectedSize + 1);
+	if (bytes.size() != expectedSize) {
 		fail(error, QStringLiteral("The local AI model changed size or could not be read completely."));
 		return false;
 	}
-	if (QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) != modelSha256()) {
+	if (QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) != expectedSha256) {
 		fail(error, QStringLiteral("The local AI model checksum does not match. Download it again."));
 		return false;
 	}
@@ -260,98 +520,93 @@ bool LibraryImageEncoder::open(const QString &path, QString *error)
 	using GetApiBase = const OrtApiBase * (ORT_API_CALL *)();
 	const auto getApiBase = reinterpret_cast<GetApiBase>(m_impl->runtime.resolve("OrtGetApiBase"));
 	const OrtApiBase *base = getApiBase ? getApiBase() : nullptr;
-	m_impl->api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
+	if (base != nullptr) {
+		m_impl->api = base->GetApi(24);
+		if (m_impl->api == nullptr) {
+			m_impl->api = base->GetApi(17);
+		}
+	}
 	if (!m_impl->api) {
-		fail(error, QStringLiteral("The local AI runtime does not support ONNX Runtime API 30."));
+		fail(error, QStringLiteral("The local AI runtime does not support ONNX Runtime API 17+."));
 		return false;
 	}
 	const auto api = m_impl->api;
-	OrtSessionOptions *options = nullptr;
-	auto cleanup = qScopeGuard([&] {
-		if (options) {
-			api->ReleaseSessionOptions(options);
-		}
-	});
 	auto failedOpen = qScopeGuard([&] { m_impl->close(); });
 	if (!m_impl->check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "GrabberLocalAI", &m_impl->environment), error)
 		|| !m_impl->check(api->DisableTelemetryEvents(m_impl->environment), error)
-		|| !m_impl->check(api->CreateSessionOptions(&options), error)
-		|| !m_impl->check(api->SetIntraOpNumThreads(options, std::clamp(QThread::idealThreadCount(), 1, 4)), error)
-		|| !m_impl->check(api->SetInterOpNumThreads(options, 1), error)
-		|| !m_impl->check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), error)
-		|| !m_impl->check(api->CreateSessionFromArray(m_impl->environment, bytes.constData(), size_t(bytes.size()), options, &m_impl->session), error)
-		|| !m_impl->validate(true, error) || !m_impl->validate(false, error)
+		|| !m_impl->createSessionWithOptions(bytes, true, error)
+		|| !m_impl->validateInput(error) || !m_impl->validateOutput(error)
 		|| !m_impl->check(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &m_impl->memory), error)) {
 		return false;
 	}
 	failedOpen.dismiss();
+	log(QStringLiteral("Local AI encoder initialized (%1)").arg(m_impl->providerDetail), Logger::Info);
 	return true;
 }
 
-QVector<float> LibraryImageEncoder::preprocess(const QByteArray &thumbnail, QString *error)
+QString LibraryImageEncoder::executionProvider() const
+{
+	return m_impl->provider;
+}
+
+QString LibraryImageEncoder::executionProviderDetail() const
+{
+	return m_impl->providerDetail;
+}
+
+QVector<float> LibraryImageEncoder::preprocess(const QImage &input, QString *error)
 {
 	if (error) {
 		error->clear();
 	}
-	if (thumbnail.isEmpty() || thumbnail.size() > 16 * 1024 * 1024) {
-		fail(error, QStringLiteral("The cached preview is missing or too large for local AI."));
+	if (input.isNull() || !isValidDimensions(input.size())) {
+		fail(error, QStringLiteral("The preview is invalid or has oversized dimensions."));
 		return {};
 	}
-	QBuffer buffer;
-	buffer.setData(thumbnail);
-	buffer.open(QIODevice::ReadOnly);
-	QImageReader reader(&buffer);
-	const QSize dimensions = reader.size();
-	if (!dimensions.isValid() || dimensions.width() > 8192 || dimensions.height() > 8192
-		|| qint64(dimensions.width()) * dimensions.height() > 16 * 1024 * 1024) {
-		fail(error, QStringLiteral("The cached preview has invalid or oversized dimensions."));
-		return {};
-	}
-	QImage image = reader.read();
-	if (image.isNull() || image.size() != dimensions) {
-		fail(error, QStringLiteral("The cached preview could not be decoded: %1").arg(reader.errorString()));
-		return {};
-	}
-	// Straight RGBA retains RGB even for transparent pixels, like PIL convert('RGB').
-	image = image.convertToFormat(QImage::Format_RGBA8888);
+	// Straight RGB888 retains RGB channels for transparent pixels (matching PIL convert('RGB')) prior to scaling.
+	QImage image = input.convertToFormat(QImage::Format_RGB888);
 	if (image.isNull()) {
 		fail(error, QStringLiteral("The cached preview could not be converted to RGB."));
 		return {};
 	}
-	const int shortEdge = std::min(image.width(), image.height());
-	const int resizedWidth = int(qint64(image.width()) * ImageSize / shortEdge);
-	const int resizedHeight = int(qint64(image.height()) * ImageSize / shortEdge);
-	const auto horizontal = filters(image.width(), resizedWidth, (resizedWidth - ImageSize) / 2);
-	const auto vertical = filters(image.height(), resizedHeight, (resizedHeight - ImageSize) / 2);
-	QByteArray intermediate(image.height() * ImageSize * 3, Qt::Uninitialized);
-	for (int row = 0; row < image.height(); ++row) {
-		const auto source = image.constScanLine(row);
-		for (int column = 0; column < ImageSize; ++column) {
-			const auto &filter = horizontal[column];
-			for (int channel = 0; channel < 3; ++channel) {
-				qint64 total = 1 << (CoefficientBits - 1);
-				for (int offset = 0; offset < filter.weights.size(); ++offset) {
-					total += qint64(source[(filter.start + offset) * 4 + channel]) * filter.weights[offset];
-				}
-				intermediate[(row * ImageSize + column) * 3 + channel] = char(filteredByte(total));
-			}
+	if (image.width() != ImageSize || image.height() != ImageSize) {
+		image = image.scaled(ImageSize, ImageSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		if (image.format() != QImage::Format_RGB888) {
+			image = image.convertToFormat(QImage::Format_RGB888);
 		}
 	}
-	QVector<float> values(ImageSize * ImageSize * 3);
+	if (image.isNull() || image.width() != ImageSize || image.height() != ImageSize) {
+		fail(error, QStringLiteral("The cached preview could not be resized for local AI."));
+		return {};
+	}
+	constexpr int planeSize = ImageSize * ImageSize;
+	QVector<float> values(planeSize * 3);
+	float *rPlane = values.data();
+	float *gPlane = rPlane + planeSize;
+	float *bPlane = gPlane + planeSize;
 	for (int row = 0; row < ImageSize; ++row) {
-		const auto &filter = vertical[row];
-		for (int column = 0; column < ImageSize; ++column) {
-			for (int channel = 0; channel < 3; ++channel) {
-				qint64 total = 1 << (CoefficientBits - 1);
-				for (int offset = 0; offset < filter.weights.size(); ++offset) {
-					total += qint64(quint8(intermediate[((filter.start + offset) * ImageSize + column) * 3 + channel])) * filter.weights[offset];
-				}
-				const float rescaled = float(filteredByte(total) * (1.0 / 255.0));
-				values[channel * ImageSize * ImageSize + row * ImageSize + column] = (rescaled - Mean[channel]) / Deviation[channel];
-			}
+		const uchar *src = image.constScanLine(row);
+		const int rowOffset = row * ImageSize;
+		for (int col = 0; col < ImageSize; ++col) {
+			const int px = col * 3;
+			rPlane[rowOffset + col] = (float(src[px] * (1.0 / 255.0)) - Mean[0]) / Deviation[0];
+			gPlane[rowOffset + col] = (float(src[px + 1] * (1.0 / 255.0)) - Mean[1]) / Deviation[1];
+			bPlane[rowOffset + col] = (float(src[px + 2] * (1.0 / 255.0)) - Mean[2]) / Deviation[2];
 		}
 	}
 	return values;
+}
+
+QVector<float> LibraryImageEncoder::preprocess(const QByteArray &thumbnail, QString *error)
+{
+	const QImage image = decodeThumbnail(thumbnail, error);
+	return image.isNull() ? QVector<float>{} : preprocess(image, error);
+}
+
+QVector<float> LibraryImageEncoder::encode(const QImage &image, QString *error)
+{
+	const auto batch = encodeBatch({image}, error);
+	return batch.isEmpty() ? QVector<float>{} : batch.first();
 }
 
 QVector<float> LibraryImageEncoder::encode(const QByteArray &thumbnail, QString *error)
@@ -363,71 +618,116 @@ QVector<float> LibraryImageEncoder::encode(const QByteArray &thumbnail, QString 
 		fail(error, QStringLiteral("The local AI model is not open."));
 		return {};
 	}
-	auto pixels = preprocess(thumbnail, error);
-	if (pixels.isEmpty()) {
+	const QImage image = decodeThumbnail(thumbnail, error);
+	if (image.isNull()) {
 		return {};
 	}
-	const auto api = m_impl->api;
-	OrtValue *input = nullptr;
-	OrtValue *output = nullptr;
-	OrtTensorTypeAndShapeInfo *tensor = nullptr;
-	auto cleanup = qScopeGuard([&] {
-		if (tensor) {
-			api->ReleaseTensorTypeAndShapeInfo(tensor);
+	return encode(image, error);
+}
+
+QList<QVector<float>> LibraryImageEncoder::encodeBatch(const QList<QImage> &images, QString *error)
+{
+	if (error) {
+		error->clear();
+	}
+	QList<QVector<float>> results(images.size());
+	if (!m_impl->session) {
+		fail(error, QStringLiteral("The local AI model is not open."));
+		return results;
+	}
+	if (images.isEmpty()) {
+		return results;
+	}
+
+	constexpr int sampleSize = 3 * ImageSize * ImageSize;
+	QList<int> validIndices;
+	QVector<float> packed;
+	validIndices.reserve(images.size());
+	packed.reserve(images.size() * sampleSize);
+
+	QString firstError;
+	for (int i = 0; i < images.size(); ++i) {
+		QString itemError;
+		const auto pixels = preprocess(images[i], &itemError);
+		if (pixels.size() == sampleSize) {
+			validIndices.append(i);
+			packed.append(pixels);
+		} else if (firstError.isEmpty() && !itemError.isEmpty()) {
+			firstError = itemError;
 		}
-		if (output) {
-			api->ReleaseValue(output);
+	}
+	if (validIndices.isEmpty()) {
+		fail(error, firstError);
+		return results;
+	}
+
+	const int count = int(validIndices.size());
+	if (!m_impl->dynamicBatch && count > 1) {
+		for (int i = 0; i < count; ++i) {
+			QString itemError;
+			const auto single = m_impl->runBatchRaw(packed.constData() + qsizetype(i) * sampleSize, 1, &itemError);
+			if (!single.isEmpty() && !single.first().isEmpty()) {
+				results[validIndices[i]] = single.first();
+			} else if (firstError.isEmpty()) {
+				firstError = itemError;
+			}
 		}
-		if (input) {
-			api->ReleaseValue(input);
+		if (!firstError.isEmpty()) {
+			fail(error, firstError);
 		}
-	});
-	const int64_t inputShape[] = {1, 3, ImageSize, ImageSize};
-	const char *inputNames[] = {"pixel_values"};
-	const char *outputNames[] = {"image_embeds"};
-	if (!m_impl->check(api->CreateTensorWithDataAsOrtValue(m_impl->memory, pixels.data(), size_t(pixels.size()) * sizeof(float), inputShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input), error)
-		|| !m_impl->check(api->Run(m_impl->session, nullptr, inputNames, &input, 1, outputNames, 1, &output), error)
-		|| !m_impl->check(api->GetTensorTypeAndShape(output, &tensor), error)) {
-		return {};
+		return results;
 	}
-	size_t rank = 0;
-	size_t elements = 0;
-	ONNXTensorElementDataType type;
-	if (!m_impl->check(api->GetDimensionsCount(tensor, &rank), error)
-		|| !m_impl->check(api->GetTensorElementType(tensor, &type), error)
-		|| !m_impl->check(api->GetTensorShapeElementCount(tensor, &elements), error)) {
-		return {};
-	}
-	std::array<int64_t, 2> outputShape{};
-	if (rank != 2 || type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || elements != EmbeddingSize) {
-		fail(error, QStringLiteral("The local AI runtime returned an invalid embedding tensor."));
-		return {};
-	}
-	if (!m_impl->check(api->GetDimensions(tensor, outputShape.data(), outputShape.size()), error)) {
-		return {};
-	}
-	void *data = nullptr;
-	if (outputShape[0] != 1 || outputShape[1] != EmbeddingSize || !m_impl->check(api->GetTensorMutableData(output, &data), error) || !data) {
-		fail(error, QStringLiteral("The local AI runtime returned an invalid embedding shape."));
-		return {};
-	}
-	const auto floats = static_cast<const float *>(data);
-	double squaredNorm = 0.0;
-	for (int index = 0; index < EmbeddingSize; ++index) {
-		if (!std::isfinite(floats[index])) {
-			fail(error, QStringLiteral("The local AI runtime returned a non-finite embedding."));
-			return {};
+
+	QString batchError;
+	const auto batchVectors = m_impl->runBatchRaw(packed.constData(), count, &batchError);
+	if (batchVectors.size() == count) {
+		for (int i = 0; i < count; ++i) {
+			results[validIndices[i]] = batchVectors[i];
 		}
-		squaredNorm += double(floats[index]) * floats[index];
+	} else if (count > 1) {
+		// Fallback to single-image inference if a batch run failed on an execution provider.
+		for (int i = 0; i < count; ++i) {
+			QString itemError;
+			const auto single = m_impl->runBatchRaw(packed.constData() + qsizetype(i) * sampleSize, 1, &itemError);
+			if (!single.isEmpty() && !single.first().isEmpty()) {
+				results[validIndices[i]] = single.first();
+			} else if (firstError.isEmpty()) {
+				firstError = itemError;
+			}
+		}
+		batchError = firstError;
 	}
-	if (!std::isfinite(squaredNorm) || squaredNorm <= 1e-20) {
-		fail(error, QStringLiteral("The local AI runtime returned an empty embedding."));
-		return {};
+	if (!batchError.isEmpty()) {
+		fail(error, batchError);
 	}
-	const double norm = std::sqrt(squaredNorm);
-	QVector<float> result(EmbeddingSize);
-	for (int index = 0; index < EmbeddingSize; ++index) {
-		result[index] = float(floats[index] / norm);
+	return results;
+}
+
+QList<QVector<float>> LibraryImageEncoder::encodeBatch(const QList<QByteArray> &thumbnails, QString *error)
+{
+	if (error) {
+		error->clear();
+	}
+	if (!m_impl->session) {
+		fail(error, QStringLiteral("The local AI model is not open."));
+		return QList<QVector<float>>(thumbnails.size());
+	}
+	QList<QImage> decoded;
+	decoded.reserve(thumbnails.size());
+	QString firstError;
+	for (const QByteArray &bytes : thumbnails) {
+		QString itemError;
+		decoded.append(decodeThumbnail(bytes, &itemError));
+		if (firstError.isEmpty() && !itemError.isEmpty()) {
+			firstError = itemError;
+		}
+	}
+	QString batchError;
+	auto result = encodeBatch(decoded, &batchError);
+	if (!firstError.isEmpty() && batchError.isEmpty()) {
+		fail(error, firstError);
+	} else if (!batchError.isEmpty()) {
+		fail(error, batchError);
 	}
 	return result;
 }

@@ -10,6 +10,7 @@ bool safeCopyFile(const QString &from, const QString &dest, bool backup = false)
 // Stream a replacement through QSaveFile; failures preserve the existing destination.
 bool atomicCopyFile(const QString &from, const QString &dest);
 bool safeWriteFile(const QString &filePath, const QByteArray &data, bool backup = false);
+bool safeWriteBinaryFile(const QString &filePath, const QByteArray &data);
 
 bool ensureFileParent(const QString &filePath);
 bool writeFile(const QString &filePath, const QByteArray &data);

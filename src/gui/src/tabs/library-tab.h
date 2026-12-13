@@ -47,6 +47,7 @@ class LibraryTab : public QWidget
 
 	signals:
 		void importFinished(int added, int duplicates, int failed);
+		void moreLikeThisRequested(const QString &key, const QSharedPointer<Image> &image);
 
 	protected:
 		void dragEnterEvent(QDragEnterEvent *event) override;

@@ -1,6 +1,7 @@
 #ifndef IMAGE_GRID_H
 #define IMAGE_GRID_H
 
+#include <functional>
 #include <QAbstractListModel>
 #include <QCache>
 #include <QHash>
@@ -49,12 +50,14 @@ class ImageGridModel : public QAbstractListModel
 		void update(const ImageGridItem &item);
 		void remove(const QString &key);
 		void insert(int row, const ImageGridItem &item);
+		void setThumbnailProvider(std::function<QByteArray(const QString &)> provider);
 
 	private:
 		void reindex(int from);
 		QList<ImageGridItem> m_items;
 		QHash<QString, int> m_rows;
 		mutable QCache<QString, QPixmap> m_decoded {96 * 1024};
+		std::function<QByteArray(const QString &)> m_thumbnailProvider;
 };
 
 class ImageGridView;

@@ -98,9 +98,11 @@ class TagBackground
 class TasteProfile
 {
 	public:
-		static TasteProfile build(const QList<LibraryEntry> &entries, const QHash<QString, double> &dislikedTags = {}, const QDateTime &now = QDateTime::currentDateTimeUtc(), const TagBackground &background = {}, const TasteTuning &tuning = {});
+		static TasteProfile build(const QList<LibraryEntry> &entries, const QHash<QString, double> &dislikedTags = {}, const QDateTime &now = QDateTime::currentDateTimeUtc(), const TagBackground &background = {}, const TasteTuning &tuning = {}, const QHash<QString, DiscoveryFeedback> &tagFeedback = {});
 		static QString normalize(const QString &tag);
 		static bool isMetaTag(const QString &name, const QString &type = {});
+		/** Smooth [0, 1] prior from post score (higher scores modestly preferred, negative scores suppressed). */
+		static double qualityScore(int postScore, const QString &website = {});
 		/** Groups of tags that name the same thing on different sources, such as hidden_sex_toy and stealth_sex_toy. */
 		static const QList<QStringList> &synonymGroups();
 
@@ -128,12 +130,16 @@ class TasteProfile
 		const TasteTuning &tuning() const;
 		/** Searches for new pictures; tags whose earlier results were shown but never rated are picked less often. */
 		QList<DiscoveryQuery> queries(const QStringList &sources, int count, quint32 seed, const QHash<QString, DiscoveryFeedback> &feedback = {}) const;
+		/** Searches derived from one specific picture ("More like this") across the selected sources. */
+		QList<DiscoveryQuery> queriesForSeed(const QStringList &seedTags, const QStringList &sources, int count, quint32 seed) const;
 
 		/** Rating weight per source website. */
 		const QHash<QString, double> &siteWeights() const;
 
 		/** Cosine-like match of a candidate's tags against this profile; negative when it matches disliked tags. */
 		double score(const QStringList &tags) const;
+		/** Calibrated [0, 1] tag match score suitable for blending with visual taste probabilities. */
+		double calibratedScore(const QStringList &tags) const;
 
 		/** Rated picture key to its rating weight, used to weigh visual seeds. */
 		const QHash<QString, double> &seedWeights() const;

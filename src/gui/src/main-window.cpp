@@ -1,4 +1,5 @@
 #include "main-window.h"
+#include <QActionGroup>
 #include <QCloseEvent>
 #include <QDateTime>
 #include <QCompleter>
@@ -8,10 +9,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileDialog>
+#include <QLayout>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QNetworkProxy>
+#include <QScopeGuard>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QStringList>
 #if (QT_VERSION >= QT_VERSION_CHECK(5, 4, 0))
 	#include <QSysInfo>
@@ -45,6 +49,7 @@
 #include "models/api/api.h"
 #include "models/favorite.h"
 #include "models/filtering/post-filter.h"
+#include "models/library-recommendations.h"
 #include "models/profile.h"
 #include "monitoring/monitoring-center.h"
 #include "network/network-reply.h"
@@ -133,11 +138,40 @@ void MainWindow::init(const QStringList &args, const QMap<QString, QString> &par
 	tabifyDockWidget(ui->dock_kfl, ui->dock_favorites);
 	ui->dock_internet->raise();
 
+	auto *pageGroup = new QActionGroup(this);
+	pageGroup->setExclusive(true);
+	auto addViewPage = [this, pageGroup](const QString &id, const QString &label, const QString &objectName, const QKeySequence &shortcut = {}) {
+		auto *action = new QAction(label, this);
+		action->setObjectName(objectName);
+		action->setCheckable(true);
+		if (!shortcut.isEmpty()) {
+			action->setShortcut(shortcut);
+		}
+		pageGroup->addAction(action);
+		ui->menuView->addAction(action);
+		m_pageActions.insert(id, action);
+		connect(action, &QAction::triggered, this, [this, id]() { showPage(id); });
+	};
+	addViewPage(QStringLiteral("discover"), tr("Discover"), QStringLiteral("actionViewDiscover"), QKeySequence(QStringLiteral("Alt+1")));
+	addViewPage(QStringLiteral("search"), tr("Search"), QStringLiteral("actionViewSearch"), QKeySequence(QStringLiteral("Alt+2")));
+	addViewPage(QStringLiteral("library"), tr("Library"), QStringLiteral("actionViewLibrary"), QKeySequence(QStringLiteral("Alt+3")));
+	addViewPage(QStringLiteral("following"), tr("Following"), QStringLiteral("actionViewFollowing"), QKeySequence(QStringLiteral("Alt+4")));
+	addViewPage(QStringLiteral("downloads"), tr("Downloads"), QStringLiteral("actionViewDownloads"), QKeySequence(QStringLiteral("Alt+5")));
+	addViewPage(QStringLiteral("monitors"), tr("Monitors"), QStringLiteral("actionViewMonitors"), QKeySequence(QStringLiteral("Alt+6")));
+	if (m_logTab != nullptr) {
+		addViewPage(QStringLiteral("log"), tr("Log"), QStringLiteral("actionViewLog"));
+	}
+	ui->menuView->addSeparator();
 	ui->menuView->addAction(ui->dock_internet->toggleViewAction());
 	ui->menuView->addAction(ui->dock_wiki->toggleViewAction());
 	ui->menuView->addAction(ui->dock_kfl->toggleViewAction());
 	ui->menuView->addAction(ui->dock_favorites->toggleViewAction());
 	ui->menuView->addAction(ui->dockOptions->toggleViewAction());
+	ui->menuView->addSeparator();
+	auto *resetLayout = new QAction(tr("Reset window layout"), this);
+	resetLayout->setObjectName(QStringLiteral("actionResetWindowLayout"));
+	connect(resetLayout, &QAction::triggered, this, &MainWindow::resetWindowLayout);
+	ui->menuView->addAction(resetLayout);
 
 	m_favorites = m_profile->getFavorites();
 
@@ -281,9 +315,41 @@ void MainWindow::init(const QStringList &args, const QMap<QString, QString> &par
 		m_restore = response == QMessageBox::Yes;
 	}
 
+	// Navigation rail: create and dock before restoreState() so QMainWindow preserves its toolbar slot.
+	m_nav = new NavRail(this);
+	m_nav->addPage("discover", tr("Discover"), NavRail::Discover, tr("New pictures picked from your likes and favorites"));
+	m_nav->addPage("search", tr("Search"), NavRail::Search, tr("Your search tabs (Ctrl+T for a new one)"));
+	m_nav->addPage("library", tr("Library"), NavRail::Library, tr("Liked, favorited and imported pictures"));
+	m_nav->addPage("following", tr("Following"), NavRail::Following, tr("Favorite tags and artists, with new posts since your last visit"));
+	m_nav->addPage("downloads", tr("Downloads"), NavRail::Downloads, tr("Download queue and batch downloads"));
+	m_nav->addPage("monitors", tr("Monitors"), NavRail::Monitors, tr("Automatic checks for new posts"));
+	m_nav->addStretch();
+	if (m_logTab != nullptr) {
+		m_nav->addPage("log", tr("Log"), NavRail::Log, tr("Technical log"));
+	}
+	m_nav->addAction("settings", tr("Settings"), NavRail::Settings, tr("Options"));
+	m_navBar = new QToolBar(tr("Navigation"), this);
+	m_navBar->setObjectName("navigationBar");
+	m_navBar->setAllowedAreas(Qt::LeftToolBarArea);
+	m_navBar->setMovable(false);
+	m_navBar->setFloatable(false);
+	m_navBar->setContextMenuPolicy(Qt::PreventContextMenu);
+	m_navBar->toggleViewAction()->setEnabled(false);
+	m_navBar->toggleViewAction()->setVisible(false);
+	m_navBar->setStyleSheet("QToolBar#navigationBar { border: 0; padding: 0; margin: 0; spacing: 0; }");
+	m_navBar->addWidget(m_nav);
+	addToolBar(Qt::LeftToolBarArea, m_navBar);
+	connect(m_nav, &NavRail::pageRequested, this, &MainWindow::showPage);
+	connect(m_nav, &NavRail::actionRequested, this, [this](const QString &id) {
+		if (id == QLatin1String("settings")) {
+			options();
+		}
+	});
+
 	// Loading last window state, size and position from the settings file
 	restoreGeometry(m_settings->value("geometry").toByteArray());
 	restoreState(m_settings->value("state").toByteArray());
+	ensureNavigationBar();
 
 	// Download queue
 	const int maxConcurrency = qMax(1, qMin(m_settings->value("Save/simultaneous").toInt(), 10));
@@ -343,6 +409,11 @@ void MainWindow::init(const QStringList &args, const QMap<QString, QString> &par
 		m_libraryTab->showView(collection, smartFilter);
 		ui->tabWidget->setCurrentWidget(m_libraryTab);
 	});
+	connect(m_libraryTab, &LibraryTab::moreLikeThisRequested, this, [this](const QString &key, const QSharedPointer<Image> &image) {
+		const QVector<float> vector = m_homeTab->recommendations()->vectors().value(key);
+		ui->tabWidget->setCurrentWidget(m_homeTab);
+		m_homeTab->showSimilar(key, image, vector);
+	});
 
 	// Tab corner widget
 	auto *cornerWidget = new QWidget(this);
@@ -377,40 +448,12 @@ void MainWindow::init(const QStringList &args, const QMap<QString, QString> &par
 		{ m_tabSelector->markStaticTab(m_logTab); }
 		layout->addWidget(m_tabSelector);
 
-	// Navigation rail: permanent pages leave the tab strip, which only lists search tabs.
-	m_nav = new NavRail(this);
-	m_nav->addPage("discover", tr("Discover"), NavRail::Discover, tr("New pictures picked from your likes and favorites"));
-	m_nav->addPage("search", tr("Search"), NavRail::Search, tr("Your search tabs (Ctrl+T for a new one)"));
-	m_nav->addPage("library", tr("Library"), NavRail::Library, tr("Liked, favorited and imported pictures"));
-	m_nav->addPage("following", tr("Following"), NavRail::Following, tr("Favorite tags and artists, with new posts since your last visit"));
-	m_nav->addPage("downloads", tr("Downloads"), NavRail::Downloads, tr("Download queue and batch downloads"));
-	m_nav->addPage("monitors", tr("Monitors"), NavRail::Monitors, tr("Automatic checks for new posts"));
-	m_nav->addStretch();
-	if (m_logTab != nullptr) {
-		m_nav->addPage("log", tr("Log"), NavRail::Log, tr("Technical log"));
-	}
-	m_nav->addAction("settings", tr("Settings"), NavRail::Settings, tr("Options"));
-	// A toolbar area sits outside the dock areas, so the rail stays at the window edge.
-	auto *navBar = new QToolBar(tr("Navigation"), this);
-	navBar->setObjectName("navigationBar");
-	navBar->setMovable(false);
-	navBar->setFloatable(false);
-	navBar->setContextMenuPolicy(Qt::PreventContextMenu);
-	navBar->toggleViewAction()->setEnabled(false);
-	navBar->setStyleSheet("QToolBar#navigationBar { border: 0; padding: 0; margin: 0; spacing: 0; }");
-	navBar->addWidget(m_nav);
-	addToolBar(Qt::LeftToolBarArea, navBar);
-	connect(m_nav, &NavRail::pageRequested, this, &MainWindow::showPage);
-	connect(m_nav, &NavRail::actionRequested, this, [this](const QString &id) {
-		if (id == QLatin1String("settings")) {
-			options();
-		}
-	});
 	for (QWidget *page : {static_cast<QWidget*>(m_homeTab), static_cast<QWidget*>(m_libraryTab), static_cast<QWidget*>(m_favoritesTab), static_cast<QWidget*>(m_downloadsTab), static_cast<QWidget*>(m_monitorsTab), static_cast<QWidget*>(m_logTab)}) {
 		if (page != nullptr) {
 			ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(page), false);
 		}
 	}
+	ensureNavigationBar();
 
 	// Load given files
 	parseArgs(args, params);
@@ -521,6 +564,8 @@ void MainWindow::initialLoginsDone()
 	m_forcedTab.clear();
 
 	setCurrentTab(ui->tabWidget->currentWidget());
+	syncChrome();
+	ensureNavigationBar();
 	m_loaded = true;
 
 	m_monitoringCenter->start();
@@ -808,7 +853,65 @@ void MainWindow::syncChrome()
 		{m_homeTab, "discover"}, {m_libraryTab, "library"}, {m_favoritesTab, "following"},
 		{m_downloadsTab, "downloads"}, {m_monitorsTab, "monitors"}, {m_logTab, "log"},
 	};
-	m_nav->setCurrent(search ? QStringLiteral("search") : ids.value(current));
+	const QString activeId = search ? QStringLiteral("search") : ids.value(current);
+	m_nav->setCurrent(activeId);
+	if (QAction *action = m_pageActions.value(activeId)) {
+		action->setChecked(true);
+	}
+	ensureNavigationBar();
+}
+
+void MainWindow::ensureNavigationBar()
+{
+	if (m_navBar == nullptr || m_ensuringNav) {
+		return;
+	}
+	m_ensuringNav = true;
+	auto resetFlag = qScopeGuard([this]() { m_ensuringNav = false; });
+	const bool badArea = toolBarArea(m_navBar) != Qt::LeftToolBarArea;
+	const bool floating = m_navBar->isFloating();
+	const bool hidden = m_navBar->isHidden();
+	const bool badOrientation = m_navBar->orientation() != Qt::Vertical;
+	const bool badGeometry = isVisible() && (m_navBar->width() < 72 || m_navBar->height() < 100
+		|| (menuBar() != nullptr && menuBar()->isVisible() && m_navBar->geometry().intersects(menuBar()->geometry())));
+	if (badArea || floating || hidden || badOrientation || badGeometry) {
+		removeToolBar(m_navBar);
+		m_navBar->setParent(this);
+		m_navBar->setAllowedAreas(Qt::LeftToolBarArea);
+		m_navBar->setMovable(false);
+		m_navBar->setFloatable(false);
+		m_navBar->setOrientation(Qt::Vertical);
+		addToolBar(Qt::LeftToolBarArea, m_navBar);
+		m_navBar->setVisible(true);
+		m_navBar->show();
+		if (layout() != nullptr) {
+			layout()->activate();
+		}
+	}
+}
+
+void MainWindow::resetWindowLayout()
+{
+	m_settings->remove("state");
+	m_settings->sync();
+	for (QDockWidget *dock : {ui->dock_internet, ui->dock_wiki, ui->dock_kfl, ui->dock_favorites, ui->dockOptions}) {
+		dock->setFloating(false);
+		addDockWidget(Qt::LeftDockWidgetArea, dock);
+	}
+	tabifyDockWidget(ui->dock_internet, ui->dock_wiki);
+	tabifyDockWidget(ui->dock_wiki, ui->dock_kfl);
+	tabifyDockWidget(ui->dock_kfl, ui->dock_favorites);
+	ui->dock_internet->raise();
+	m_docksShown = true;
+	m_dockVisibility.clear();
+	syncChrome();
+	ensureNavigationBar();
+}
+
+void MainWindow::showEvent(QShowEvent *event)
+{
+	QMainWindow::showEvent(event);
+	ensureNavigationBar();
 }
 
 void MainWindow::closeCurrentTab()
@@ -880,12 +983,16 @@ void MainWindow::changeEvent(QEvent *event)
 	if (event->type() == QEvent::LanguageChange) {
 		ui->retranslateUi(this);
 	}
-	// Minimize to tray
-	else if (event->type() == QEvent::WindowStateChange && (windowState() & Qt::WindowMinimized)) {
-		bool tray = m_settings->value("Monitoring/enableTray", false).toBool();
-		bool minimizeToTray = m_settings->value("Monitoring/minimizeToTray", false).toBool();
-		if (tray && minimizeToTray && m_trayIcon != nullptr && m_trayIcon->isVisible()) {
-			QTimer::singleShot(250, this, SLOT(hide()));
+	// Maximize / state restoration check
+	else if (event->type() == QEvent::WindowStateChange) {
+		if (windowState() & Qt::WindowMinimized) {
+			bool tray = m_settings->value("Monitoring/enableTray", false).toBool();
+			bool minimizeToTray = m_settings->value("Monitoring/minimizeToTray", false).toBool();
+			if (tray && minimizeToTray && m_trayIcon != nullptr && m_trayIcon->isVisible()) {
+				QTimer::singleShot(250, this, SLOT(hide()));
+			}
+		} else {
+			ensureNavigationBar();
 		}
 	}
 
@@ -941,6 +1048,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 		m_downloadsTab->saveLinkList(m_profile->getPath() + "/restore.igl");
 		saveTabs(m_profile->getPath() + "/tabs.json");
 		setDocksShown(true); // Persist the search layout, not the temporarily hidden one.
+		ensureNavigationBar();
 		m_settings->setValue("state", saveState());
 		m_settings->setValue("geometry", saveGeometry());
 		m_settings->setValue("crashed", false);

@@ -1,9 +1,11 @@
 #ifndef CUSTOMNETWORKACCESSMANAGER_H
 #define CUSTOMNETWORKACCESSMANAGER_H
 
+#include <functional>
 #include <QNetworkAccessManager>
 #include <QQueue>
 #include <QString>
+#include <QUrl>
 
 
 class QNetworkReply;
@@ -22,6 +24,8 @@ class CustomNetworkAccessManager : public QNetworkAccessManager
 		void sslErrorHandler(QNetworkReply *reply, const QList<QSslError> &errors);
 
 		static QQueue<QString> NextFiles;
+		/** Test hook: returns the file to answer a URL with, or an empty string to use NextFiles. */
+		static std::function<QString(const QUrl &)> Responder;
 
 	protected:
 		QNetworkReply *makeErrorReply(const QNetworkRequest &request, const QString &code = QString());

@@ -1121,3 +1121,65 @@ TEST_CASE("Taste dialog screenshot for a profile copy", "[.][tastediag]")
 	QApplication::processEvents();
 	REQUIRE(table->grab().save(QString(screenshot).replace(".png", "-bottom.png")));
 }
+
+TEST_CASE("Discover conviction cut, band fingerprint cache, shown cap, and More Like This UI work cleanly", "[library][home][discovery]")
+{
+	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = jsonDanbooru(profile.data());
+	seedTagBackground(profile.data(), site->url());
+	saveRated(profile.data(), 801, QString(32, 'a'), "forest", true);
+
+	// Legacy discover.json without tagFeedback loads cleanly alongside conviction slicing.
+	QJsonArray batch;
+	for (int i = 0; i < 30; ++i) {
+		batch.append(post(1000 + i, QString("%1").arg(i + 1, 32, 16, QChar('0')),
+			i < 8 ? QString("forest sky") : QString("beach")));
+	}
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "batch.json", batch));
+	for (int i = 0; i < 30; ++i) {
+		CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, QString("p%1.png").arg(i), QColor::fromHsv((i * 19) % 360, 210, 210)));
+	}
+
+	HomeTab home(profile.data(), nullptr);
+	home.resize(1100, 800);
+	home.show();
+	auto *model = home.grid()->gridModel();
+	REQUIRE(QTest::qWaitFor([&home, model]() { return !home.feed()->isBusy() && model->rowCount() > 0; }, 10000));
+	// Balanced keeps top ~28% (<= 20) from the pooled 30 candidates instead of dumping 80%.
+	REQUIRE(model->rowCount() >= 6);
+	REQUIRE(model->rowCount() <= 16);
+	REQUIRE(home.feed()->shownCacheCount() == model->rowCount());
+	REQUIRE(home.feed()->fingerprintCacheCount() == model->rowCount());
+	REQUIRE(home.feed()->shownCacheCount() <= DiscoveryFeed::maxShownCache());
+
+	// "More like this" opens focus banner and "Back to My Feed" clears it.
+	const QString firstKey = model->item(0).key;
+	const auto seedImg = home.feed()->image(firstKey);
+	REQUIRE(seedImg != nullptr);
+	CustomNetworkAccessManager::NextFiles.clear();
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "seed.json", {
+		post(2001, QString(32, 'b'), "forest night")
+	}));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "seed_out.png", Qt::cyan));
+	home.showSimilar(firstKey, seedImg);
+	auto *banner = home.findChild<QFrame*>("homeSeedBanner");
+	REQUIRE(banner != nullptr);
+	REQUIRE(banner->isVisible());
+	REQUIRE(home.feed()->hasSeedPicture());
+	REQUIRE(QTest::qWaitFor([&home]() { return !home.feed()->isBusy() && home.grid()->gridModel()->rowCount() == 1; }, 8000));
+
+	auto *backBtn = home.findChild<QPushButton*>("homeSeedBack");
+	REQUIRE(backBtn != nullptr);
+	CustomNetworkAccessManager::NextFiles.clear();
+	CustomNetworkAccessManager::NextFiles.enqueue(writePosts(directory, "myfeed.json", {
+		post(2002, QString(32, 'c'), "forest moss")
+	}));
+	CustomNetworkAccessManager::NextFiles.enqueue(writePreview(directory, "myfeed.png", Qt::magenta));
+	QTest::mouseClick(backBtn, Qt::LeftButton);
+	REQUIRE_FALSE(home.feed()->hasSeedPicture());
+	REQUIRE_FALSE(banner->isVisible());
+	REQUIRE(QTest::qWaitFor([&home]() { return !home.feed()->isBusy(); }, 8000));
+}

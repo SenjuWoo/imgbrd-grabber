@@ -183,7 +183,7 @@ static int runCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGui
 	const QCommandLineOption loadTagDatabaseOption(QStringList() << "load-tag-database", "load the tag database of the given sources.");
 	const QCommandLineOption importLibraryOption("import-library", "Import image files or folders into Library by reference. Supply their paths as positional arguments.");
 	parser.addOption(importLibraryOption);
-	const QCommandLineOption indexLibraryOption("index-library", "Build or update the local AI index. Requires the verified CLIP model in this profile; no uploads.");
+	const QCommandLineOption indexLibraryOption("index-library", "Build or update the local AI index. Requires the verified SigLIP 2 model in this profile; no uploads.");
 	parser.addOption(indexLibraryOption);
 	parser.addOption(tagsOption);
 	parser.addOption(sourceOption);
@@ -263,7 +263,7 @@ static int runCliArgs(QCoreApplication *app, Profile *profile, bool defaultToGui
 		int resultCode = 1;
 		QObject::connect(&recommendations, &LibraryRecommendations::indexFinished, &loop, [&](const LibraryIndexResult &result) {
 			const QJsonObject output {{"total", result.total}, {"indexed", result.indexed}, {"reused", result.reused},
-				{"skipped", result.skipped}, {"failed", result.failed}, {"cancelled", result.cancelled}, {"error", result.error}, {"errors", QJsonArray::fromStringList(result.errors)}};
+				{"skipped", result.skipped}, {"failed", result.failed}, {"cancelled", result.cancelled}, {"provider", result.provider}, {"error", result.error}, {"errors", QJsonArray::fromStringList(result.errors)}};
 			QTextStream(stdout) << QJsonDocument(output).toJson(QJsonDocument::Compact) << Qt::endl;
 			resultCode = result.error.isEmpty() && result.failed == 0 && !result.cancelled ? 0 : 1;
 			loop.quit();

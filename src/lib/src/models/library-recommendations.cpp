@@ -1,5 +1,7 @@
 #include "library-recommendations.h"
+#include <QByteArray>
 #include <QCryptographicHash>
+#include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -15,11 +17,17 @@
 #include <QTimer>
 #include <QtConcurrent>
 #include <cmath>
+#include <cstring>
 #include "models/library-image-encoder.h"
 #include "models/profile.h"
 #include "utils/file-utils.h"
 
 namespace {
+	constexpr char BinaryMagic[4] = {'G', 'R', 'B', 'I'};
+	constexpr quint32 BinaryVersion = 2;
+	constexpr qint64 MaxBinaryCacheBytes = 256LL * 1024 * 1024;
+	constexpr int IndexBatchSize = 8;
+
 	QString fingerprint(const QByteArray &thumbnail)
 	{
 		return QString::fromLatin1(QCryptographicHash::hash(thumbnail, QCryptographicHash::Sha256).toHex());
@@ -27,7 +35,7 @@ namespace {
 
 	bool validVector(const QVector<float> &vector)
 	{
-		if (vector.size() != 512) {
+		if (vector.size() != LibraryImageEncoder::embeddingSize()) {
 			return false;
 		}
 		double norm = 0;
@@ -45,31 +53,43 @@ namespace {
 		return QString("recommendations/hidden/%1").arg(scope);
 	}
 
-	QString saveCache(const QString &path, const QHash<QString, QVector<float>> &vectors, const QHash<QString, QString> &fingerprints, const QHash<QString, QPair<QString, QString>> &digests)
+	QString saveBinaryCache(const QString &path, const QHash<QString, QVector<float>> &vectors, const QHash<QString, QString> &fingerprints, const QHash<QString, QPair<QString, QString>> &digests)
 	{
-		QJsonObject records;
+		QList<QString> keys;
+		keys.reserve(vectors.size());
 		for (auto it = vectors.constBegin(); it != vectors.constEnd(); ++it) {
-			if (!validVector(it.value())) {
-				continue;
+			if (validVector(it.value())) {
+				keys.append(it.key());
 			}
-			QJsonArray vector;
-			for (float value : it.value()) {
-				vector.append(double(value));
-			}
-			QJsonObject record {{"thumbnail", fingerprints.value(it.key())}, {"vector", vector}};
-			// The revision lets the next start trust this digest without reading and hashing the preview again.
-			const auto digest = digests.value(it.key());
-			if (!digest.first.isEmpty() && digest.second == fingerprints.value(it.key())) {
-				record.insert("revision", digest.first);
-			}
-			records.insert(it.key(), record);
 		}
-		const QJsonObject root {{"version", 1}, {"model", LibraryImageEncoder::modelId()}, {"model_sha256", LibraryImageEncoder::modelSha256()}, {"entries", records}};
-		const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
-		if (bytes.size() > 64 * 1024 * 1024) {
-			return LibraryRecommendations::tr("Local AI index exceeds the 64 MiB cache limit. Existing saved index was preserved.");
+		std::sort(keys.begin(), keys.end());
+
+		QByteArray bytes;
+		bytes.reserve(64 + keys.size() * (96 + LibraryImageEncoder::embeddingSize() * int(sizeof(float))));
+		QDataStream stream(&bytes, QIODevice::WriteOnly);
+		stream.setVersion(QDataStream::Qt_6_0);
+		stream.setByteOrder(QDataStream::LittleEndian);
+		stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+
+		stream.writeRawData(BinaryMagic, 4);
+		stream << BinaryVersion << quint32(LibraryImageEncoder::embeddingSize());
+		stream << LibraryImageEncoder::modelId().toUtf8() << LibraryImageEncoder::modelSha256().toUtf8();
+		stream << quint32(keys.size());
+
+		for (const QString &key : keys) {
+			const QString fp = fingerprints.value(key);
+			const auto digest = digests.value(key);
+			const QString revision = (!digest.first.isEmpty() && digest.second == fp) ? digest.first : QString();
+			stream << key.toUtf8() << revision.toUtf8() << fp.toUtf8();
+			const auto &vector = vectors.value(key);
+			for (float value : vector) {
+				stream << value;
+			}
 		}
-		if (!ensureFileParent(path) || !safeWriteFile(path, bytes)) {
+		if (bytes.size() > MaxBinaryCacheBytes) {
+			return LibraryRecommendations::tr("Local AI index exceeds the 256 MiB cache limit. Existing saved index was preserved.");
+		}
+		if (!ensureFileParent(path) || !safeWriteBinaryFile(path, bytes)) {
 			return LibraryRecommendations::tr("Could not save the local AI index. Existing saved index was preserved.");
 		}
 		return {};
@@ -83,8 +103,9 @@ LibraryRecommendations::LibraryRecommendations(Profile *profile, QObject *parent
 	m_reindex->setInterval(1000);
 	connect(m_reindex, &QTimer::timeout, this, &LibraryRecommendations::startIndexing);
 	loadCache();
+	const int modelMb = int(std::llround(double(LibraryImageEncoder::modelSize()) / (1024.0 * 1024.0)));
 	m_status = modelAvailable() ? tr("Local AI index: %1 pictures. Update to include new pictures.").arg(indexedCount())
-							   : tr("Set up local AI to recommend pictures without tags. Model download: 89 MB.");
+							   : tr("Set up local AI to recommend pictures without tags. Model download: %1 MB.").arg(modelMb);
 	connect(profile->library(), &LibraryStore::imageChanged, this, &LibraryRecommendations::invalidate);
 	connect(m_watcher, &QFutureWatcher<LibraryIndexResult>::finished, this, [this]() {
 		if (m_indexPending) {
@@ -119,14 +140,16 @@ void LibraryRecommendations::finishIndexing(bool notify)
 	invalidate(QString());
 	m_reindex->stop();
 	if (result.error.isEmpty()) {
-		result.error = saveCache(cachePath(m_profile->getPath()), m_vectors, m_fingerprints, m_digests);
+		result.error = saveBinaryCache(cachePath(m_profile->getPath()), m_vectors, m_fingerprints, m_digests);
 	}
 	if (!result.error.isEmpty()) {
 		m_status = result.error;
 	} else {
 		m_profile->getSettings()->setValue("recommendations/localEnabled", true);
-		m_status = tr("%1 indexed · %2 reused · %3 skipped (no usable preview) · %4 failed%5")
+		const QString via = result.provider.isEmpty() ? QString() : QStringLiteral(" · %1").arg(result.provider);
+		m_status = tr("%1 indexed · %2 reused · %3 skipped (no usable preview) · %4 failed%5%6")
 			.arg(result.indexed).arg(result.reused).arg(result.skipped).arg(result.failed)
+			.arg(via)
 			.arg(result.cancelled ? tr(" · Cancelled; completed indexing kept.") : QString());
 	}
 	if (!result.errors.isEmpty()) {
@@ -143,6 +166,11 @@ void LibraryRecommendations::finishIndexing(bool notify)
 }
 
 QString LibraryRecommendations::cachePath(const QString &profileDirectory)
+{
+	return QDir(profileDirectory).filePath("recommendations/index.bin");
+}
+
+QString LibraryRecommendations::legacyCachePath(const QString &profileDirectory)
 {
 	return QDir(profileDirectory).filePath("recommendations/index.json");
 }
@@ -164,12 +192,80 @@ QString LibraryRecommendations::status() const { return m_status; }
 
 void LibraryRecommendations::loadCache()
 {
-	QFile file(cachePath(m_profile->getPath()));
-	// ponytail: a bounded JSON cache covers personal libraries; use a derived SQLite table when indexes exceed 64 MiB.
-	if (!file.open(QIODevice::ReadOnly) || file.size() > 64 * 1024 * 1024) {
+	QFile binFile(cachePath(m_profile->getPath()));
+	if (binFile.open(QIODevice::ReadOnly)) {
+		if (binFile.size() > MaxBinaryCacheBytes || binFile.size() < 20) {
+			return;
+		}
+		const QByteArray raw = binFile.readAll();
+		QDataStream stream(raw);
+		stream.setVersion(QDataStream::Qt_6_0);
+		stream.setByteOrder(QDataStream::LittleEndian);
+		stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+
+		char magic[4]{};
+		if (stream.readRawData(magic, 4) != 4 || std::memcmp(magic, BinaryMagic, 4) != 0) {
+			return;
+		}
+		quint32 version = 0, dim = 0, count = 0;
+		QByteArray modelIdBytes, modelShaBytes;
+		stream >> version >> dim >> modelIdBytes >> modelShaBytes >> count;
+		if (stream.status() != QDataStream::Ok || version != BinaryVersion || int(dim) != LibraryImageEncoder::embeddingSize()
+			|| QString::fromUtf8(modelIdBytes) != LibraryImageEncoder::modelId()
+			|| QString::fromUtf8(modelShaBytes) != LibraryImageEncoder::modelSha256()
+			|| count > 2000000u) {
+			return;
+		}
+
+		struct CachedRecord
+		{
+			QString revision;
+			QString thumbnailSha;
+			QVector<float> vector;
+		};
+		QHash<QString, CachedRecord> parsed;
+		parsed.reserve(int(std::min<quint32>(count, 100000u)));
+		for (quint32 i = 0; i < count; ++i) {
+			QByteArray keyBytes, revBytes, fpBytes;
+			stream >> keyBytes >> revBytes >> fpBytes;
+			if (stream.status() != QDataStream::Ok) {
+				return;
+			}
+			const int vecDim = int(dim);
+			QVector<float> vector(vecDim);
+			for (int d = 0; d < vecDim; ++d) {
+				stream >> vector[d];
+			}
+			if (stream.status() != QDataStream::Ok) {
+				return;
+			}
+			const QString key = QString::fromUtf8(keyBytes);
+			const QString rev = QString::fromUtf8(revBytes);
+			const QString fp = QString::fromUtf8(fpBytes);
+			if (!rev.isEmpty()) {
+				m_digests.insert(key, {rev, fp});
+			}
+			if (validVector(vector)) {
+				parsed.insert(key, {rev, fp, std::move(vector)});
+			}
+		}
+
+		const auto digests = thumbnailDigests();
+		for (auto it = digests.constBegin(); it != digests.constEnd(); ++it) {
+			const auto recIt = parsed.constFind(it.key());
+			if (recIt != parsed.constEnd() && recIt->thumbnailSha == it.value()) {
+				m_vectors.insert(it.key(), recIt->vector);
+				m_fingerprints.insert(it.key(), it.value());
+			}
+		}
 		return;
 	}
-	const auto root = QJsonDocument::fromJson(file.readAll()).object();
+
+	QFile jsonFile(legacyCachePath(m_profile->getPath()));
+	if (!jsonFile.open(QIODevice::ReadOnly) || jsonFile.size() > 64 * 1024 * 1024) {
+		return;
+	}
+	const auto root = QJsonDocument::fromJson(jsonFile.readAll()).object();
 	if (root["version"].toInt() != 1 || root["model"].toString() != LibraryImageEncoder::modelId()
 		|| root["model_sha256"].toString() != LibraryImageEncoder::modelSha256()) {
 		return;
@@ -190,11 +286,11 @@ void LibraryRecommendations::loadCache()
 			continue;
 		}
 		const auto array = record["vector"].toArray();
-		if (array.size() != 512) {
+		if (array.size() != LibraryImageEncoder::embeddingSize()) {
 			continue;
 		}
 		QVector<float> vector;
-		vector.reserve(512);
+		vector.reserve(LibraryImageEncoder::embeddingSize());
 		bool numeric = true;
 		for (const auto &value : array) {
 			numeric = numeric && value.isDouble();
@@ -301,32 +397,68 @@ void LibraryRecommendations::startIndexing()
 		if (!encoder.open(LibraryImageEncoder::modelPath(directory), &result.error)) {
 			return result;
 		}
+		result.provider = encoder.executionProvider();
 		int done = 0;
+		QList<QString> batchKeys;
+		QList<QString> batchDigests;
+		QList<QByteArray> batchThumbs;
+		batchKeys.reserve(IndexBatchSize);
+		batchDigests.reserve(IndexBatchSize);
+		batchThumbs.reserve(IndexBatchSize);
+
+		auto flushBatch = [&]() {
+			if (batchKeys.isEmpty()) {
+				return;
+			}
+			QString batchError;
+			const auto encoded = encoder.encodeBatch(batchThumbs, &batchError);
+			for (int i = 0; i < batchKeys.size(); ++i) {
+				const QString &key = batchKeys[i];
+				const QVector<float> vec = i < encoded.size() ? encoded[i] : QVector<float>{};
+				if (validVector(vec)) {
+					result.vectors.insert(key, vec);
+					result.fingerprints.insert(key, batchDigests[i]);
+					++result.indexed;
+				} else {
+					++result.failed;
+					if (result.errors.size() < 5) {
+						result.errors.append(key + ": " + (batchError.isEmpty() ? QStringLiteral("Invalid embedding") : batchError));
+					}
+				}
+			}
+			batchKeys.clear();
+			batchDigests.clear();
+			batchThumbs.clear();
+			QMetaObject::invokeMethod(this, [this, done, total = result.total]() { emit progress(done, total); }, Qt::QueuedConnection);
+		};
+
 		for (const auto &entry : entries) {
 			if (cancelFlag->load()) {
-				result.cancelled = true; break;
+				result.cancelled = true;
+				break;
 			}
 			const auto &[key, thumbnail] = entry;
 			const auto digest = fingerprint(thumbnail);
 			if (thumbnail.isEmpty()) {
 				++result.skipped;
+				++done;
 			} else if (result.fingerprints.value(key) == digest && validVector(result.vectors.value(key))) {
 				++result.reused;
+				++done;
 			} else {
-				QString error;
-				const auto vector = encoder.encode(thumbnail, &error);
-				if (validVector(vector)) {
-					result.vectors.insert(key, vector); result.fingerprints.insert(key, digest); ++result.indexed;
-				} else {
-					++result.failed;
-					if (result.errors.size() < 5) {
-						result.errors.append(key + ": " + error);
-					}
+				batchKeys.append(key);
+				batchDigests.append(digest);
+				batchThumbs.append(thumbnail);
+				++done;
+				if (batchKeys.size() >= IndexBatchSize) {
+					flushBatch();
 				}
 			}
-			++done;
-			QMetaObject::invokeMethod(this, [this, done, total = result.total]() { emit progress(done, total); }, Qt::QueuedConnection);
 		}
+		if (!cancelFlag->load()) {
+			flushBatch();
+		}
+		QMetaObject::invokeMethod(this, [this, done, total = result.total]() { emit progress(done, total); }, Qt::QueuedConnection);
 		return result;
 	}));
 	emit changed();

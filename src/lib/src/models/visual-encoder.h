@@ -30,6 +30,7 @@ class VisualEncoder : public QObject
 		void failed(const QString &key, const QString &error);
 
 	private:
+		void deliverBatch(const QList<QString> &keys, const QList<QVector<float>> &vectors, const QString &errorMsg);
 		QThread m_thread;
 		QObject *m_worker;
 		std::shared_ptr<std::atomic_bool> m_stopping;

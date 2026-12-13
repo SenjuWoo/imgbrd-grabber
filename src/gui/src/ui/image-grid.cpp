@@ -114,14 +114,18 @@ QVariant ImageGridModel::data(const QModelIndex &index, int role) const
 		case Qt::AccessibleDescriptionRole: return item.tooltip;
 		case Qt::AccessibleTextRole: return item.title;
 		case PixmapRole: {
-			if (!item.pixmap.isNull() || item.encoded.isEmpty()) {
+			if (!item.pixmap.isNull()) {
 				return item.pixmap;
 			}
 			if (const QPixmap *cached = m_decoded.object(item.key)) {
 				return *cached;
 			}
+			const QByteArray bytes = !item.encoded.isEmpty() ? item.encoded : (m_thumbnailProvider ? m_thumbnailProvider(item.key) : QByteArray());
+			if (bytes.isEmpty()) {
+				return item.pixmap;
+			}
 			QPixmap decoded;
-			decoded.loadFromData(item.encoded);
+			decoded.loadFromData(bytes);
 			if (!decoded.isNull()) {
 				m_decoded.insert(item.key, new QPixmap(decoded), std::max<qint64>(1, qint64(decoded.width()) * decoded.height() * 4 / 1024));
 			}
@@ -215,6 +219,12 @@ void ImageGridModel::setRating(const QString &key, bool liked, bool favorite)
 	emit dataChanged(index(position), index(position), {LikedRole, FavoriteRole});
 }
 
+void ImageGridModel::setThumbnailProvider(std::function<QByteArray(const QString &)> provider)
+{
+	m_thumbnailProvider = std::move(provider);
+	m_decoded.clear();
+}
+
 void ImageGridModel::update(const ImageGridItem &item)
 {
 	const int position = row(item.key);
@@ -222,7 +232,8 @@ void ImageGridModel::update(const ImageGridItem &item)
 		return;
 	}
 	ImageGridItem &current = m_items[position];
-	const bool picture = current.encoded != item.encoded || (!item.pixmap.isNull() && current.pixmap.cacheKey() != item.pixmap.cacheKey());
+	const bool lazyRefresh = m_thumbnailProvider && item.encoded.isEmpty() && item.pixmap.isNull();
+	const bool picture = lazyRefresh || current.encoded != item.encoded || (!item.pixmap.isNull() && current.pixmap.cacheKey() != item.pixmap.cacheKey());
 	if (!picture && current.title == item.title && current.tooltip == item.tooltip && current.badge == item.badge && current.liked == item.liked && current.favorite == item.favorite) {
 		return;
 	}

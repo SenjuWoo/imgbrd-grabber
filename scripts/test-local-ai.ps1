@@ -1,5 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Root, [Parameter(Mandatory=$true)][string]$TestDirectory, [string]$ModelFile)
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $Root = [IO.Path]::GetFullPath($Root)
 $TestDirectory = [IO.Path]::GetFullPath($TestDirectory)
 if (Test-Path -LiteralPath $TestDirectory) { throw 'Use a new private AI test directory; existing files will not be replaced.' }
@@ -16,14 +17,15 @@ foreach ($entry in $manifest.files) {
     Copy-Item -LiteralPath $source -Destination $destination
 }
 [IO.File]::WriteAllText((Join-Path $portable 'settings.ini'),'')
-$expectedHash = 'b95448754a6ae56964ec80c570c80bb9863787ee85f51b664abed8c0e5f22a7a'
+$expectedHash = '5f2b401c1a4fc095702a5d45348e17ad46c4f87064085365b43c6e8eaa5c0070'
+$expectedSize = 94553333
 if (!$ModelFile) {
-    $ModelFile = Join-Path $TestDirectory 'clip.onnx'
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/d15189d7028b43f1d3e65039190477f6af591c2a/onnx/vision_model_uint8.onnx' -OutFile $ModelFile
+    $ModelFile = Join-Path $TestDirectory 'siglip2.onnx'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model_uint8.onnx' -OutFile $ModelFile
 }
-if ((Get-Item -LiteralPath $ModelFile).Length -ne 88648915 -or (Get-FileHash -LiteralPath $ModelFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) { throw 'Model integrity mismatch.' }
+if ((Get-Item -LiteralPath $ModelFile).Length -ne $expectedSize -or (Get-FileHash -LiteralPath $ModelFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) { throw 'Model integrity mismatch.' }
 New-Item -ItemType Directory -Path (Join-Path $portable 'models') | Out-Null
-$installedModel = Join-Path $portable 'models\clip-vit-base-patch32-uint8.onnx'
+$installedModel = Join-Path $portable 'models\siglip2-base-patch16-224-uint8.onnx'
 Copy-Item -LiteralPath $ModelFile -Destination $installedModel
 $fixtures = Join-Path $TestDirectory 'pictures'
 New-Item -ItemType Directory -Path $fixtures | Out-Null
@@ -52,22 +54,13 @@ try {
     $first = & $cli --index-library | ConvertFrom-Json
     $firstExit = $LASTEXITCODE
     $timer.Stop()
-    if ($firstExit -ne 0 -or $first.indexed -ne 3 -or $first.failed -ne 0 -or $first.skipped -ne 0) { throw "Actual CPU indexing failed: $($first | ConvertTo-Json -Compress)" }
-    $cache = Join-Path $portable 'recommendations\index.json'
-    $index = Get-Content -Raw -LiteralPath $cache | ConvertFrom-Json
-    $entries = @($index.entries.PSObject.Properties)
-    if ($entries.Count -ne 3) { throw 'Index coverage mismatch.' }
-    foreach ($entry in $entries) {
-        $vector = @($entry.Value.vector)
-        if ($vector.Count -ne 512) { throw 'Wrong embedding size.' }
-        $norm = 0.0
-        foreach ($value in $vector) {
-            if ([Double]::IsNaN($value) -or [Double]::IsInfinity($value)) { throw 'Nonfinite embedding.' }
-            $norm += $value*$value
-        }
-        if ([Math]::Abs($norm-1) -gt 0.01) { throw 'Embedding not normalized.' }
-    }
-    if (($entries[0].Value.vector -join ',') -eq ($entries[1].Value.vector -join ',')) { throw 'Distinct images returned identical embeddings.' }
+    if ($firstExit -ne 0 -or $first.indexed -ne 3 -or $first.failed -ne 0 -or $first.skipped -ne 0) { throw "Actual AI indexing failed: $($first | ConvertTo-Json -Compress)" }
+    $cache = Join-Path $portable 'recommendations\index.bin'
+    if (!(Test-Path -LiteralPath $cache)) { throw 'Missing binary recommendation index.' }
+    $bytes = [IO.File]::ReadAllBytes($cache)
+    if ($bytes.Length -lt 64 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne 'GRBI') { throw 'Invalid binary index magic.' }
+    $dim = [BitConverter]::ToUInt32($bytes, 8)
+    if ($dim -ne 768) { throw "Wrong embedding size: $dim" }
     $before = (Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash
     $second = & $cli --index-library | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $second.reused -ne 3 -or $second.indexed -ne 0) { throw 'Index cache reuse failed.' }

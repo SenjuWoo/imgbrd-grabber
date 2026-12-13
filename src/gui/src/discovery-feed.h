@@ -12,7 +12,9 @@
 #include <QSharedPointer>
 #include <QStringList>
 #include <QVector>
+#include <array>
 #include "models/taste-profile.h"
+#include "models/visual-taste-model.h"
 #include "utils/image-fingerprint.h"
 
 
@@ -32,6 +34,9 @@ struct DiscoveryItem
 	double score = 0;
 	bool visual = false;
 	QStringList matches;
+	double visualScore = -1.0;
+	QString matchedExample;
+	QString artist;
 };
 
 /** A picture hidden with "Not interested", kept so it can be restored. */
@@ -60,6 +65,12 @@ class DiscoveryFeed : public QObject
 		void setVisualEnabled(bool enabled);
 		bool visualActive() const;
 		bool visualEnabled() const { return m_visualEnabled; }
+		/** Focus Discover on pictures visually and tag-wise similar to one picture ("More like this"). */
+		void setSeedPicture(const QString &key, const QSharedPointer<Image> &image, const QVector<float> &vector = {});
+		void clearSeedPicture();
+		bool hasSeedPicture() const;
+		QString seedLabel() const;
+		QSharedPointer<Image> seedImage() const;
 		void restart();
 		void fetchMore();
 		void cancel();
@@ -68,8 +79,15 @@ class DiscoveryFeed : public QObject
 		bool isBusy() const;
 		bool lastBatchProductive() const { return m_batchEmitted > 0; }
 		const TasteProfile &taste();
+		const VisualTasteModel &visualModel() const { return m_visualModel; }
 		const TagBackground &background() const { return m_background; }
 		const QHash<QString, DiscoveryFeedback> &feedback() const { return m_feedback; }
+		const QHash<QString, DiscoveryFeedback> &tagFeedback() const { return m_tagFeedback; }
+		QVector<float> cachedVector(const QString &key) const { return m_shownVectors.value(key); }
+		static int maxShownCache();
+		static int maxFingerprintCache();
+		int shownCacheCount() const { return int(m_shown.size()); }
+		int fingerprintCacheCount() const { return int(m_shownFingerprints.size()); }
 		/** How many hidden pictures carried each tag. */
 		const QHash<QString, double> &hiddenTags() const { return m_dislikedTags; }
 		QSharedPointer<Image> image(const QString &key) const;
@@ -116,6 +134,7 @@ class DiscoveryFeed : public QObject
 		void itemsReady(const QList<DiscoveryItem> &items);
 		void busyChanged(bool busy);
 		void statusChanged(const QString &status);
+		void seedChanged();
 
 	private:
 		struct HiddenRecord
@@ -132,6 +151,8 @@ class DiscoveryFeed : public QObject
 			QStringList query;
 			double tagScore = 0;
 			double visualScore = -1;
+			QString matchedLibraryKey;
+			QVector<float> vector;
 			ImageFingerprint fingerprint;
 			bool done = false;
 			bool dropped = false; // A better tagged copy of the same picture replaced it.
@@ -147,13 +168,17 @@ class DiscoveryFeed : public QObject
 		QString seenForeverPath() const;
 		void rebuildTaste();
 		void pageFinished(Page *page, bool success);
-		void emitGroup(int group, bool force);
+		void flushPool(bool includeIncomplete);
 		void finishIfIdle();
 		void startNextPreview();
 		void previewFinished(ThumbnailLoader *loader, const QString &key);
 		void encoded(const QString &key, const QVector<float> &vector);
 		void candidateDone(const QString &key);
 		void ratingChanged();
+		bool isShownFingerprintDuplicate(const ImageFingerprint &fp) const;
+		void recordShownFingerprint(const ImageFingerprint &fp);
+		void recordShownImage(const QString &key, const QSharedPointer<Image> &image, const QVector<float> &vector);
+		void rebuildFingerprintBuckets();
 		enum class End
 		{
 			Done, // Nothing is waited for any more; requests the round let go of keep loading.
@@ -167,7 +192,6 @@ class DiscoveryFeed : public QObject
 		void restSource(const QString &website, const QString &name);
 		bool hasAnswerableSource() const;
 		void setBusy(bool busy);
-		double visualScore(const QVector<float> &vector) const;
 
 		Profile *m_profile;
 		LibraryRecommendations *m_recommendations;
@@ -210,15 +234,24 @@ class DiscoveryFeed : public QObject
 		QList<QPointer<ThumbnailLoader>> m_loaders;
 
 		QHash<QString, QSharedPointer<Image>> m_shown;
+		QList<QString> m_shownOrder;
+		QHash<QString, QVector<float>> m_shownVectors;
 		QList<ImageFingerprint> m_shownFingerprints;
+		QHash<quint32, QList<int>> m_fingerprintBuckets;
 		QSet<QString> m_shownMd5;
 		// Pictures already shown: key (and "md5:<md5>" so another source's copy counts too) -> when, in epoch seconds.
 		QHash<QString, qint64> m_seen;
 		// With "Never", shown pictures move here and to discover-seen.txt: a set has no size cap, so an old
 		// picture cannot come back just because the timed map had to forget its oldest entries.
 		QSet<QString> m_seenForever;
-		// Shown but not yet marked seen: they count once the next batch is asked for (key, md5).
-		QList<QPair<QString, QString>> m_pendingSeen;
+		struct PendingSeen
+		{
+			QString key;
+			QString md5;
+			QStringList tags;
+		};
+		// Shown but not yet marked seen: they count once the next batch is asked for.
+		QList<PendingSeen> m_pendingSeen;
 		QStringList m_hidden;
 		QSet<QString> m_hiddenSet;
 		QHash<QString, HiddenRecord> m_hiddenRecords;
@@ -227,13 +260,19 @@ class DiscoveryFeed : public QObject
 		TagBackground m_background;
 		bool m_backgroundChanged = false;
 		QHash<QString, DiscoveryFeedback> m_feedback;
+		QHash<QString, DiscoveryFeedback> m_tagFeedback;
 		QHash<QString, QStringList> m_shownQueries;
 		QSet<QString> m_credited;
 		// Source whose newest-posts listing failed -> epoch seconds until which it is not sampled again.
 		QHash<QString, qint64> m_unsampleable;
 		// The running round was started by an answer the previous round had let go of.
 		bool m_lateRound = false;
-		QList<QPair<QVector<float>, double>> m_visualSeeds;
+		VisualTasteModel m_visualModel;
+		QString m_seedKey;
+		QSharedPointer<Image> m_seedImage;
+		QStringList m_seedTags;
+		QSet<QString> m_seedTagSet;
+		QVector<float> m_seedVector;
 };
 
 #endif // DISCOVERY_FEED_H

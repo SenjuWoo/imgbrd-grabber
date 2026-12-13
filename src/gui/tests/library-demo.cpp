@@ -18,6 +18,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTreeWidget>
+#include <QUrl>
 #include "custom-network-access-manager.h"
 #include "discovery-feed.h"
 #include "models/image.h"
@@ -113,7 +114,7 @@ TEST_CASE("Library demo capture", "[.][library][demo]")
 
 TEST_CASE("Discover demo capture", "[.][home][demo]")
 {
-	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });
+	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); CustomNetworkAccessManager::Responder = nullptr; });
 	QTemporaryDir directory;
 	REQUIRE(directory.isValid());
 	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
@@ -140,21 +141,48 @@ TEST_CASE("Discover demo capture", "[.][home][demo]")
 		const QString key = profile->library()->saveImage(image);
 		REQUIRE((id == 1 ? profile->library()->setFavorite(key, true) : profile->library()->setLiked(key, true)));
 	}
-	QJsonArray posts;
-	for (int i = 0; i < 24; ++i) {
-		posts.append(QJsonObject {{"id", 100 + i}, {"md5", QString("%1").arg(100 + i, 32, 10, QChar('0'))},
-			{"file_url", QString("https://test.invalid/p%1.png").arg(i)}, {"tag_string", "landscape mountains lake"}, {"image_width", 800}, {"image_height", 1000}});
+	// Three mock pages of distinct pictures. The conviction slice keeps only a share of every page, so one
+	// page of 24 no longer fills a screenshot. Pages and previews are served by URL (Responder) because a
+	// strict queue desynchronises as soon as the feed fetches fewer previews than a page holds.
+	constexpr int postsPerPage = 24;
+	constexpr int pages = 3;
+	const char *const prefixes[pages] = {"p", "q", "r"};
+	for (int page = 0; page < pages; ++page) {
+		QJsonArray posts;
+		for (int i = 0; i < postsPerPage; ++i) {
+			const int id = 100 + page * 100 + i;
+			posts.append(QJsonObject {{"id", id}, {"md5", QString("%1").arg(id, 32, 10, QChar('0'))},
+				{"file_url", QString("https://test.invalid/%1%2.png").arg(QLatin1String(prefixes[page])).arg(i)}, {"tag_string", "landscape mountains lake"}, {"image_width", 800}, {"image_height", 1000}});
+		}
+		QFile response(directory.filePath(QString("posts%1.json").arg(page + 1)));
+		REQUIRE(response.open(QIODevice::WriteOnly));
+		response.write(QJsonDocument(posts).toJson());
+		response.close();
+		for (int i = 0; i < postsPerPage; ++i) {
+			const QString path = directory.filePath(QString("preview_%1_%2.png").arg(QLatin1String(prefixes[page])).arg(i));
+			REQUIRE(landscape(page * 100 + i + 7, 320, 400).save(path));
+		}
 	}
-	QFile response(directory.filePath("posts.json"));
-	REQUIRE(response.open(QIODevice::WriteOnly));
-	response.write(QJsonDocument(posts).toJson());
-	response.close();
-	CustomNetworkAccessManager::NextFiles.enqueue(response.fileName());
-	for (int i = 0; i < 24; ++i) {
-		const QString path = directory.filePath(QString("preview%1.png").arg(i));
-		REQUIRE(landscape(i + 7, 320, 400).save(path));
-		CustomNetworkAccessManager::NextFiles.enqueue(path);
-	}
+	int pageRequests = 0;
+	CustomNetworkAccessManager::Responder = [&directory, &pageRequests, &prefixes](const QUrl &url) -> QString {
+		const QString name = url.fileName();
+		if (name.contains(QLatin1String("posts"))) {
+			return directory.filePath(QString("posts%1.json").arg(qMin(pageRequests++, pages - 1) + 1));
+		}
+		// The site builds preview, sample and file URLs from the post MD5, so answer by that ID.
+		QString md5 = name.left(name.lastIndexOf('.'));
+		if (md5.startsWith(QLatin1String("sample-"))) {
+			md5.remove(0, 7);
+		}
+		bool ok = false;
+		const int id = md5.toInt(&ok);
+		if (!ok || md5.size() != 32 || id < 100 || id >= 100 + pages * 100) {
+			return QString();
+		}
+		const int page = (id - 100) / 100;
+		const int index = (id - 100) % 100;
+		return directory.filePath(QString("preview_%1_%2.png").arg(QLatin1String(prefixes[page])).arg(index));
+	};
 	HomeTab home(profile.data(), nullptr);
 	home.resize(1440, 900);
 	home.show();

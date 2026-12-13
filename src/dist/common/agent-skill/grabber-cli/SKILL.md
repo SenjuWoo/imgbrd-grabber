@@ -84,7 +84,7 @@ Grabber-cli --import-library "<file or folder>" ["<more paths>"]
 Grabber-cli --index-library
 ```
 
-Both print one JSON object (`processed`/`failed`/`total`/`errors`, or the index counts) and exit 1 if anything failed.
+Both print one JSON object (`processed`/`failed`/`total`/`errors`, or the index counts and `provider`) and exit 1 if anything failed.
 Import references files where they are; nothing is copied or uploaded. Indexing needs the AI model the app
 downloads, runs locally, and uploads nothing.
 

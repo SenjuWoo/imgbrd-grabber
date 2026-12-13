@@ -137,6 +137,7 @@ class Site : public QObject
 		void rateLimited(Site *site, int seconds);
 
 	private:
+		QString authCredentialFingerprint() const;
 		Profile *m_profile;
 		ReadWritePath m_dir;
 		QString m_type;

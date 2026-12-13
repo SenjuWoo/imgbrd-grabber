@@ -28,15 +28,17 @@
 
 namespace
 {
-	constexpr int BatchQueries = 4;
+	constexpr int BatchQueries = 6;
 	constexpr int PageLimit = 30;
 	constexpr int ConcurrentPreviews = 8;
 	constexpr int MaxSeen = 30000;
 	const QString Md5Prefix = QStringLiteral("md5:");
 	constexpr int MaxHidden = 5000;
 	constexpr int MaxFeedback = 3000;
+	constexpr int MaxShownCache = 1500;
+	constexpr int MaxFingerprintCache = 4000;
+	constexpr int MaxEmitPerBatch = 20;
 	// Newest posts sampled per batch to learn how common tags are on each source; only the few that fit the taste are shown.
-	// One full page everywhere: fixed-size sources (42 per page) would need several requests for more.
 	constexpr int SampleLimit = 42;
 	constexpr int SampleShown = 6;
 	constexpr double WellSampled = 200;
@@ -50,28 +52,69 @@ namespace
 	// Seconds a source whose newest-posts listing failed is not sampled again.
 	constexpr int UnsampleableRest = 30 * 60;
 
-	// Share of each source's results and of each batch kept, by variety (familiar, balanced, adventurous).
-	double sourceShare(int variety) { return variety == TasteTuning::Familiar ? 0.5 : variety == TasteTuning::Adventurous ? 1.0 : 0.7; }
-	double batchShare(int variety) { return variety == TasteTuning::Familiar ? 0.6 : variety == TasteTuning::Adventurous ? 1.0 : 0.8; }
+	double sourceShare(int variety) { return variety == TasteTuning::Familiar ? 0.55 : variety == TasteTuning::Adventurous ? 1.0 : 0.75; }
+	double batchKeepRatio(int variety) { return variety == TasteTuning::Familiar ? 0.20 : variety == TasteTuning::Adventurous ? 0.42 : 0.28; }
+	double mmrLambda(int variety) { return variety == TasteTuning::Familiar ? 0.85 : variety == TasteTuning::Adventurous ? 0.55 : 0.72; }
 
-	void zNormalize(QVector<double> &values)
+	QPair<int, int> fingerprintBins(const ImageFingerprint &fp)
 	{
-		if (values.isEmpty()) {
-			return;
+		const int aspectBin = int(std::floor(std::log(std::max(1e-4, fp.aspect)) * 32.0));
+		int sum = 0;
+		for (quint8 c : fp.colors) {
+			sum += c;
 		}
-		double mean = 0;
-		for (const double value : values) {
-			mean += value;
+		const int lumaBin = (sum / int(fp.colors.size())) >> 5;
+		return {aspectBin, lumaBin};
+	}
+
+	quint32 fingerprintBucketKey(int aspectBin, int lumaBin)
+	{
+		return (quint32(quint16(qint16(aspectBin))) << 16) | quint32(quint16(qint16(lumaBin)));
+	}
+
+	QString primaryArtist(const QSharedPointer<Image> &image, const TasteProfile &taste)
+	{
+		if (!image) {
+			return {};
 		}
-		mean /= values.size();
-		double variance = 0;
-		for (const double value : values) {
-			variance += (value - mean) * (value - mean);
+		for (const Tag &tag : image->tags()) {
+			if (tag.type().name().compare(QLatin1String("artist"), Qt::CaseInsensitive) == 0) {
+				const QString n = TasteProfile::normalize(tag.text());
+				if (!n.isEmpty()) {
+					return n;
+				}
+			}
 		}
-		const double deviation = std::sqrt(variance / values.size());
-		for (double &value : values) {
-			value = deviation > 1e-9 ? (value - mean) / deviation : 0;
+		for (const QString &raw : image->tagsString()) {
+			const QString n = TasteProfile::normalize(raw);
+			if (taste.info(n).type == QLatin1String("artist")) {
+				return n;
+			}
 		}
+		return {};
+	}
+
+	double jaccardSeedOverlap(const QStringList &tags, const QSet<QString> &seedTags)
+	{
+		if (seedTags.isEmpty() || tags.isEmpty()) {
+			return 0.0;
+		}
+		int hits = 0;
+		QSet<QString> seen;
+		for (const QString &raw : tags) {
+			const QString norm = TasteProfile::normalize(raw);
+			if (!norm.isEmpty() && !TasteProfile::isMetaTag(norm) && !seen.contains(norm)) {
+				seen.insert(norm);
+				if (seedTags.contains(norm)) {
+					++hits;
+				}
+			}
+		}
+		if (seen.isEmpty()) {
+			return 0.0;
+		}
+		const int uni = int(seen.size() + seedTags.size()) - hits;
+		return uni > 0 ? double(hits) / double(uni) : 0.0;
 	}
 }
 
@@ -105,13 +148,23 @@ DiscoveryFeed::~DiscoveryFeed()
 void DiscoveryFeed::ratingChanged()
 {
 	m_tasteDirty = true;
-	// Credit the search that found a picture once it is liked or favorited; Library keys can differ through source links.
+	// Credit both the query tags and the post's own tags once a shown picture is liked or favorited.
 	for (auto it = m_shownQueries.constBegin(); it != m_shownQueries.constEnd(); ++it) {
 		const auto image = m_shown.value(it.key());
 		if (image && !m_credited.contains(it.key()) && m_profile->library()->isRated(*image)) {
 			m_credited.insert(it.key());
+			m_visualModel.removeNegative(it.key());
 			for (const QString &tag : it.value()) {
 				m_feedback[tag].rated += 1;
+			}
+			QSet<QString> seenPostTags;
+			for (const QString &raw : image->tagsString()) {
+				const QString norm = TasteProfile::normalize(raw);
+				if (!norm.isEmpty() && !TasteProfile::isMetaTag(norm) && !seenPostTags.contains(norm)) {
+					seenPostTags.insert(norm);
+					m_tagFeedback[norm].rated += 1;
+					m_tagFeedback[norm].shown += 1;
+				}
 			}
 		}
 	}
@@ -183,6 +236,20 @@ void DiscoveryFeed::loadState()
 			m_feedback.insert(it.key(), {shown, rated});
 		}
 	}
+	const auto tagFb = root.value("tagFeedback").toObject();
+	for (auto it = tagFb.constBegin(); it != tagFb.constEnd() && m_tagFeedback.size() < MaxFeedback; ++it) {
+		const auto values = it.value().toArray();
+		const double shown = values.at(0).toDouble(), rated = values.at(1).toDouble();
+		if (shown >= 0 && rated >= 0) {
+			m_tagFeedback.insert(it.key(), {shown, rated});
+		}
+	}
+	m_visualModel.loadNegatives(
+		VisualTasteModel::cachePath(m_profile->getPath()),
+		LibraryImageEncoder::modelId(),
+		LibraryImageEncoder::modelSha256(),
+		LibraryImageEncoder::embeddingSize()
+	);
 }
 
 bool DiscoveryFeed::isSeen(const QString &key) const
@@ -357,6 +424,16 @@ void DiscoveryFeed::saveState() const
 	for (auto it = m_seen.constBegin(); it != m_seen.constEnd(); ++it) {
 		seenAt.insert(it.key(), double(it.value()));
 	}
+	QList<QPair<double, QString>> tagShown;
+	for (auto it = m_tagFeedback.constBegin(); it != m_tagFeedback.constEnd(); ++it) {
+		tagShown.append({it->shown + it->rated, it.key()});
+	}
+	std::sort(tagShown.begin(), tagShown.end(), [](const auto &left, const auto &right) { return left.first > right.first; });
+	QJsonObject tagFeedbackJson;
+	for (const auto &entry : tagShown.mid(0, MaxFeedback)) {
+		const auto &value = m_tagFeedback[entry.second];
+		tagFeedbackJson.insert(entry.second, QJsonArray {value.shown, value.rated});
+	}
 	const QJsonObject root {
 		{"version", 3},
 		{"seenAt", seenAt},
@@ -366,10 +443,15 @@ void DiscoveryFeed::saveState() const
 		{"tuning", m_tuning.toJson()},
 		{"background", m_background.toJson()},
 		{"feedback", feedback},
+		{"tagFeedback", tagFeedbackJson},
 	};
 	const QString path = statePath(m_profile->getPath());
 	if (ensureFileParent(path)) {
 		safeWriteFile(path, QJsonDocument(root).toJson(QJsonDocument::Compact));
+	}
+	const QString negPath = VisualTasteModel::cachePath(m_profile->getPath());
+	if (!m_visualModel.negatives().isEmpty() || QFileInfo::exists(negPath)) {
+		m_visualModel.saveNegatives(negPath, LibraryImageEncoder::modelId(), LibraryImageEncoder::modelSha256(), LibraryImageEncoder::embeddingSize());
 	}
 }
 
@@ -403,7 +485,81 @@ void DiscoveryFeed::setVisualEnabled(bool enabled)
 
 bool DiscoveryFeed::visualActive() const
 {
-	return m_encoder != nullptr && !m_visualSeeds.isEmpty();
+	return m_encoder != nullptr && (m_visualModel.isActive() || !m_seedVector.isEmpty());
+}
+
+int DiscoveryFeed::maxShownCache() { return MaxShownCache; }
+int DiscoveryFeed::maxFingerprintCache() { return MaxFingerprintCache; }
+
+void DiscoveryFeed::setSeedPicture(const QString &key, const QSharedPointer<Image> &image, const QVector<float> &vector)
+{
+	m_seedKey = key;
+	m_seedImage = image;
+	m_seedTags.clear();
+	m_seedTagSet.clear();
+	if (image) {
+		for (const QString &raw : image->tagsString()) {
+			const QString norm = TasteProfile::normalize(raw);
+			if (!norm.isEmpty() && !TasteProfile::isMetaTag(norm) && !m_seedTagSet.contains(norm)) {
+				m_seedTagSet.insert(norm);
+				m_seedTags.append(norm);
+			}
+		}
+	}
+	if (!vector.isEmpty()) {
+		m_seedVector = vector;
+	} else if (!key.isEmpty() && m_shownVectors.contains(key)) {
+		m_seedVector = m_shownVectors.value(key);
+	} else if (!key.isEmpty() && m_recommendations != nullptr) {
+		m_seedVector = m_recommendations->vectors().value(key);
+	} else {
+		m_seedVector.clear();
+	}
+	emit seedChanged();
+}
+
+void DiscoveryFeed::clearSeedPicture()
+{
+	if (!hasSeedPicture()) {
+		return;
+	}
+	m_seedKey.clear();
+	m_seedImage.reset();
+	m_seedTags.clear();
+	m_seedTagSet.clear();
+	m_seedVector.clear();
+	emit seedChanged();
+}
+
+bool DiscoveryFeed::hasSeedPicture() const
+{
+	return !m_seedKey.isEmpty() || m_seedImage != nullptr || !m_seedVector.isEmpty();
+}
+
+QString DiscoveryFeed::seedLabel() const
+{
+	if (!m_seedImage) {
+		return m_seedKey;
+	}
+	const QString artist = primaryArtist(m_seedImage, m_taste);
+	if (!artist.isEmpty()) {
+		return QString(artist).replace('_', ' ');
+	}
+	QStringList summary;
+	for (const QString &tag : m_seedTags) {
+		if (!TasteProfile::isMetaTag(tag) && summary.size() < 3) {
+			summary.append(QString(tag).replace('_', ' '));
+		}
+	}
+	if (!summary.isEmpty()) {
+		return summary.join(QStringLiteral(", "));
+	}
+	return m_seedImage->id() > 0 ? tr("Picture #%1").arg(m_seedImage->id()) : m_seedKey;
+}
+
+QSharedPointer<Image> DiscoveryFeed::seedImage() const
+{
+	return m_seedImage;
 }
 
 const TasteProfile &DiscoveryFeed::taste()
@@ -431,17 +587,29 @@ void DiscoveryFeed::rebuildTaste()
 			disliked.insert(name, 2);
 		}
 	}
-	m_taste = TasteProfile::build(m_profile->library()->ratedEntries(m_scope), disliked, QDateTime::currentDateTimeUtc(), m_background, m_tuning);
-	m_visualSeeds.clear();
-	if (m_encoder != nullptr) {
+	m_taste = TasteProfile::build(m_profile->library()->ratedEntries(m_scope), disliked, QDateTime::currentDateTimeUtc(), m_background, m_tuning, m_tagFeedback);
+
+	QList<VisualSeed> visualSeeds;
+	QList<QVector<float>> backgroundVecs;
+	if (m_encoder != nullptr && m_recommendations != nullptr) {
 		const auto &vectors = m_recommendations->vectors();
-		for (auto it = m_taste.seedWeights().constBegin(); it != m_taste.seedWeights().constEnd(); ++it) {
-			const auto vector = vectors.value(it.key());
-			if (vector.size() == 512) {
-				m_visualSeeds.append({vector, it.value()});
+		const auto &weights = m_taste.seedWeights();
+		const int expectedDim = LibraryImageEncoder::embeddingSize();
+		for (auto it = vectors.constBegin(); it != vectors.constEnd(); ++it) {
+			if (it.value().size() != expectedDim) {
+				continue;
+			}
+			const double w = weights.value(it.key(), 0.0);
+			if (w > 0) {
+				visualSeeds.append({it.key(), it.value(), w});
+			} else {
+				backgroundVecs.append(it.value());
 			}
 		}
 	}
+	m_visualModel.setPositives(visualSeeds);
+	m_visualModel.setBackground(backgroundVecs);
+	m_visualModel.fit();
 }
 
 QSharedPointer<Image> DiscoveryFeed::image(const QString &key) const
@@ -514,6 +682,9 @@ void DiscoveryFeed::dismiss(const QString &key, const QStringList &tags, bool ne
 	for (const QString &tag : m_shownQueries.value(key)) {
 		m_feedback[tag].shown += 2;
 	}
+	if (m_shownVectors.contains(key)) {
+		m_visualModel.addNegative({key, m_shownVectors.value(key), 2.5, true, QDateTime::currentSecsSinceEpoch()});
+	}
 	m_tasteDirty = true;
 	if (persist) {
 		saveState();
@@ -526,6 +697,7 @@ void DiscoveryFeed::resetDismissed()
 	m_hiddenSet.clear();
 	m_hiddenRecords.clear();
 	m_dislikedTags.clear();
+	m_visualModel.clearStrongNegatives();
 	m_tasteDirty = true;
 	saveState();
 }
@@ -599,7 +771,8 @@ void DiscoveryFeed::restore(const QStringList &keys)
 			m_seen.remove(Md5Prefix + md5); // Another source's copy is recognized by this alias.
 		}
 		// Restored before the next batch flushed it: it must not be marked seen behind the user's back.
-		m_pendingSeen.removeIf([&key](const QPair<QString, QString> &pending) { return pending.first == key; });
+		m_pendingSeen.removeIf([&key](const PendingSeen &pending) { return pending.key == key; });
+		m_visualModel.removeNegative(key);
 	}
 	m_tasteDirty = true;
 	saveState();
@@ -722,10 +895,75 @@ void DiscoveryFeed::restart()
 	m_backoff.clear(); // A refresh is the user asking again now.
 	m_unsampleable.clear();
 	m_shown.clear();
+	m_shownOrder.clear();
+	m_shownVectors.clear();
 	m_shownQueries.clear();
 	m_shownFingerprints.clear();
+	m_fingerprintBuckets.clear();
 	m_shownMd5.clear();
 	m_tasteDirty = true;
+}
+
+bool DiscoveryFeed::isShownFingerprintDuplicate(const ImageFingerprint &fp) const
+{
+	if (!fp.valid) {
+		return false;
+	}
+	const auto bins = fingerprintBins(fp);
+	for (int da = -1; da <= 1; ++da) {
+		for (int dl = -1; dl <= 1; ++dl) {
+			const auto bucket = m_fingerprintBuckets.value(fingerprintBucketKey(bins.first + da, bins.second + dl));
+			for (int idx : bucket) {
+				if (idx >= 0 && idx < m_shownFingerprints.size() && fp.sameImage(m_shownFingerprints[idx])) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+void DiscoveryFeed::rebuildFingerprintBuckets()
+{
+	m_fingerprintBuckets.clear();
+	for (int i = 0; i < m_shownFingerprints.size(); ++i) {
+		if (!m_shownFingerprints[i].valid) {
+			continue;
+		}
+		const auto bins = fingerprintBins(m_shownFingerprints[i]);
+		m_fingerprintBuckets[fingerprintBucketKey(bins.first, bins.second)].append(i);
+	}
+}
+
+void DiscoveryFeed::recordShownFingerprint(const ImageFingerprint &fp)
+{
+	if (!fp.valid) {
+		return;
+	}
+	const int idx = int(m_shownFingerprints.size());
+	m_shownFingerprints.append(fp);
+	const auto bins = fingerprintBins(fp);
+	m_fingerprintBuckets[fingerprintBucketKey(bins.first, bins.second)].append(idx);
+	if (m_shownFingerprints.size() > MaxFingerprintCache) {
+		m_shownFingerprints = m_shownFingerprints.mid(m_shownFingerprints.size() - MaxFingerprintCache);
+		rebuildFingerprintBuckets();
+	}
+}
+
+void DiscoveryFeed::recordShownImage(const QString &key, const QSharedPointer<Image> &image, const QVector<float> &vector)
+{
+	if (!m_shown.contains(key)) {
+		m_shownOrder.append(key);
+	}
+	m_shown.insert(key, image);
+	if (!vector.isEmpty()) {
+		m_shownVectors.insert(key, vector);
+	}
+	while (m_shownOrder.size() > MaxShownCache) {
+		const QString oldest = m_shownOrder.takeFirst();
+		m_shown.remove(oldest);
+		m_shownVectors.remove(oldest);
+	}
 }
 
 void DiscoveryFeed::fetchMore()
@@ -738,9 +976,21 @@ void DiscoveryFeed::fetchMore()
 	if (!m_pendingSeen.isEmpty()) {
 		const qint64 now = QDateTime::currentSecsSinceEpoch();
 		for (const auto &pending : std::as_const(m_pendingSeen)) {
-			m_seen.insert(pending.first, now);
-			if (!pending.second.isEmpty()) {
-				m_seen.insert(Md5Prefix + pending.second, now);
+			m_seen.insert(pending.key, now);
+			if (!pending.md5.isEmpty()) {
+				m_seen.insert(Md5Prefix + pending.md5, now);
+			}
+			const auto img = m_shown.value(pending.key);
+			const bool skipped = !m_credited.contains(pending.key) && !m_hiddenSet.contains(pending.key)
+				&& (!img || !m_profile->library()->isRated(*img));
+			if (skipped) {
+				for (const QString &tag : pending.tags) {
+					m_tagFeedback[tag].shown += 1;
+				}
+				if (m_shownVectors.contains(pending.key)) {
+					m_visualModel.addNegative({pending.key, m_shownVectors.value(pending.key), 0.20, false, now});
+					m_tasteDirty = true;
+				}
 			}
 		}
 		m_pendingSeen.clear();
@@ -828,18 +1078,26 @@ void DiscoveryFeed::fetchMore()
 		});
 		sampleSources = unsampled;
 	}
-	const int samples = m_taste.isEmpty() || sampleSources.isEmpty() ? 0 : (!unsampled.isEmpty() ? std::min<int>(2, int(unsampled.size())) : (m_batch % 3 == 2 ? 1 : 0));
+	const bool seeded = hasSeedPicture();
+	if (seeded && m_seedVector.isEmpty() && m_encoder != nullptr && m_seedImage && !m_seedImage->previewImage().isNull()) {
+		m_encoder->request(QStringLiteral("__seed__"), m_seedImage->previewImage().toImage());
+	}
+	const int samples = seeded || m_taste.isEmpty() || sampleSources.isEmpty() ? 0 : (!unsampled.isEmpty() ? std::min<int>(2, int(unsampled.size())) : (m_batch % 3 == 2 ? 1 : 0));
 	++m_batch;
 	QList<DiscoveryQuery> queries;
-	// Sources with the most ratings and the fewest samples first.
-	std::sort(sampleSources.begin(), sampleSources.end(), [this](const QString &left, const QString &right) {
-		const auto &weights = m_taste.siteWeights();
-		return (m_background.posts(left) + 1) / (weights.value(left) + 0.5) < (m_background.posts(right) + 1) / (weights.value(right) + 0.5);
-	});
-	for (int i = 0; i < samples; ++i) {
-		queries.append({sampleSources[i % sampleSources.size()], {}, tr("New on %1").arg(sampleSources[i % sampleSources.size()])});
+	if (!seeded) {
+		// Sources with the most ratings and the fewest samples first.
+		std::sort(sampleSources.begin(), sampleSources.end(), [this](const QString &left, const QString &right) {
+			const auto &weights = m_taste.siteWeights();
+			return (m_background.posts(left) + 1) / (weights.value(left) + 0.5) < (m_background.posts(right) + 1) / (weights.value(right) + 0.5);
+		});
+		for (int i = 0; i < samples; ++i) {
+			queries.append({sampleSources[i % sampleSources.size()], {}, tr("New on %1").arg(sampleSources[i % sampleSources.size()])});
+		}
+		queries.append(m_taste.queries(sources, wanted + 4, batchSeed, m_feedback));
+	} else {
+		queries.append(m_taste.queriesForSeed(m_seedTags, sources, wanted + 4, batchSeed));
 	}
-	queries.append(m_taste.queries(sources, wanted + 4, batchSeed, m_feedback));
 	QHash<QString, int> perSource;
 	QList<Page*> asked;
 	for (const auto &query : queries) {
@@ -951,7 +1209,9 @@ void DiscoveryFeed::pageFinished(Page *page, bool success)
 			const QString key = LibraryStore::imageKey(*image);
 			const QString md5 = image->md5().toLower();
 			if (key.isEmpty() || isSeen(key) || (!md5.isEmpty() && isSeen(Md5Prefix + md5)) || m_hiddenSet.contains(key) || m_shown.contains(key) || m_candidates.contains(key)
-				|| (!md5.isEmpty() && m_shownMd5.contains(md5)) || store->isKnown(*image)) {
+				|| (!md5.isEmpty() && m_shownMd5.contains(md5)) || (!m_seedKey.isEmpty() && key == m_seedKey)
+				|| (m_seedImage && !m_seedImage->md5().isEmpty() && md5 == m_seedImage->md5().toLower())
+				|| store->isKnown(*image)) {
 				continue;
 			}
 			if (!md5.isEmpty() && batchMd5.contains(md5)) {
@@ -1035,9 +1295,7 @@ void DiscoveryFeed::previewFinished(ThumbnailLoader *loader, const QString &key)
 		if (!duplicate) {
 			candidate.fingerprint = ImageFingerprint::fromImage(preview.toImage(), candidate.item.image->size());
 			// Exact copies only (other sources, re-encodes): edits and variants are different pictures.
-			for (const auto &shown : m_shownFingerprints) {
-				duplicate = duplicate || candidate.fingerprint.sameImage(shown);
-			}
+			duplicate = isShownFingerprintDuplicate(candidate.fingerprint);
 			for (auto it = m_candidates.begin(); it != m_candidates.end() && !duplicate; ++it) {
 				if (it.key() == key || it->dropped || !it->fingerprint.valid || !candidate.fingerprint.sameImage(it->fingerprint)) {
 					continue;
@@ -1056,7 +1314,7 @@ void DiscoveryFeed::previewFinished(ThumbnailLoader *loader, const QString &key)
 		if (duplicate) {
 			candidate.fingerprint = ImageFingerprint(); // The first copy already represents it.
 			candidateDone(key);
-		} else if (m_encoder != nullptr && !m_visualSeeds.isEmpty()) {
+		} else if (m_encoder != nullptr && (m_visualModel.isActive() || !m_seedVector.isEmpty() || (hasSeedPicture() && m_seedImage && !m_seedImage->previewImage().isNull()))) {
 			m_encoder->request(key, preview.toImage());
 		} else {
 			candidateDone(key);
@@ -1065,32 +1323,22 @@ void DiscoveryFeed::previewFinished(ThumbnailLoader *loader, const QString &key)
 	startNextPreview();
 }
 
-double DiscoveryFeed::visualScore(const QVector<float> &vector) const
-{
-	QList<QPair<double, double>> similarities;
-	for (const auto &seed : m_visualSeeds) {
-		if (seed.first.size() != vector.size()) {
-			continue;
-		}
-		double dot = 0;
-		for (int i = 0; i < vector.size(); ++i) {
-			dot += double(vector[i]) * seed.first[i];
-		}
-		similarities.append({dot, seed.second});
-	}
-	std::sort(similarities.begin(), similarities.end(), [](const auto &left, const auto &right) { return left.first > right.first; });
-	double sum = 0, weights = 0;
-	for (const auto &similarity : similarities.mid(0, 5)) {
-		sum += similarity.first * similarity.second;
-		weights += similarity.second;
-	}
-	return weights > 0 ? sum / weights : -1;
-}
-
 void DiscoveryFeed::encoded(const QString &key, const QVector<float> &vector)
 {
+	if (key == QLatin1String("__seed__")) {
+		m_seedVector = vector;
+		return;
+	}
 	if (m_candidates.contains(key)) {
-		m_candidates[key].visualScore = visualScore(vector);
+		auto &candidate = m_candidates[key];
+		candidate.vector = vector;
+		if (hasSeedPicture() && !m_seedVector.isEmpty()) {
+			candidate.visualScore = m_visualModel.scoreSimilarTo(m_seedVector, vector);
+		} else if (m_visualModel.isActive()) {
+			const VisualMatch match = m_visualModel.score(vector);
+			candidate.visualScore = match.score;
+			candidate.matchedLibraryKey = match.matchedKey;
+		}
 	}
 	candidateDone(key);
 }
@@ -1101,83 +1349,99 @@ void DiscoveryFeed::candidateDone(const QString &key)
 		return;
 	}
 	m_candidates[key].done = true;
-	const int group = m_candidates[key].group;
-	for (const auto &member : m_groups.value(group)) {
-		if (!m_candidates.value(member).done) {
-			return;
-		}
-	}
-	emitGroup(group, false);
 	finishIfIdle();
 }
 
-void DiscoveryFeed::emitGroup(int group, bool force)
+void DiscoveryFeed::flushPool(bool includeIncomplete)
 {
-	QList<Candidate> ready;
-	for (const auto &key : m_groups.take(group)) {
-		const Candidate candidate = m_candidates.take(key);
-		if ((candidate.done || force) && !candidate.dropped && candidate.fingerprint.valid && !candidate.item.image->previewImage().isNull()) {
-			ready.append(candidate);
+	QList<Candidate> pool;
+	for (auto it = m_candidates.constBegin(); it != m_candidates.constEnd(); ++it) {
+		const Candidate &candidate = it.value();
+		if ((candidate.done || includeIncomplete) && !candidate.dropped && candidate.fingerprint.valid && !candidate.item.image->previewImage().isNull()) {
+			pool.append(candidate);
 		}
 	}
-	QVector<double> tags, visuals;
-	int visualCount = 0;
-	for (const auto &candidate : ready) {
-		tags.append(candidate.tagScore);
-		visuals.append(candidate.visualScore);
-		visualCount += candidate.visualScore >= 0 ? 1 : 0;
+	m_candidates.clear();
+	m_groups.clear();
+	if (pool.isEmpty()) {
+		return;
 	}
-	zNormalize(tags);
-	const bool useVisual = visualCount * 2 >= ready.size() && visualCount > 1;
-	if (useVisual) {
-		QVector<double> known;
-		for (const double value : visuals) {
-			if (value >= 0) {
-				known.append(value);
-			}
+
+	const bool seeded = hasSeedPicture();
+	QRandomGenerator rng(m_seed ^ quint32(m_batch * 2654435761u));
+	for (Candidate &cand : pool) {
+		const QStringList tags = cand.item.image->tagsString();
+		const double tagCal = seeded ? jaccardSeedOverlap(tags, m_seedTagSet) : m_taste.calibratedScore(tags);
+		const double quality = TasteProfile::qualityScore(cand.item.image->value());
+		const bool hasVis = cand.visualScore >= 0;
+		double combined = 0.0;
+		if (seeded) {
+			combined = hasVis ? (0.75 * cand.visualScore + 0.20 * tagCal + 0.05 * quality) : (0.90 * tagCal + 0.10 * quality);
+		} else if (!m_taste.isEmpty()) {
+			combined = hasVis ? (0.60 * cand.visualScore + 0.30 * tagCal + 0.10 * quality) : (0.85 * tagCal + 0.15 * quality);
+		} else {
+			combined = hasVis ? (0.75 * cand.visualScore + 0.25 * quality) : quality;
 		}
-		zNormalize(known);
-		for (int i = 0, k = 0; i < visuals.size(); ++i) {
-			visuals[i] = visuals[i] >= 0 ? known[k++] : 0;
+		const double tinyTiebreak = rng.generateDouble() * 0.015;
+		cand.item.score = std::clamp(combined + tinyTiebreak, 0.0, 1.0);
+		cand.item.visual = hasVis;
+		cand.item.visualScore = cand.visualScore;
+		cand.item.artist = primaryArtist(cand.item.image, m_taste);
+		if (!cand.matchedLibraryKey.isEmpty()) {
+			const auto matched = m_profile->library()->entry(cand.matchedLibraryKey);
+			const QString matchedName = matched.image.value("tags").isNull() ? cand.matchedLibraryKey : matched.image.value("website").toString();
+			Q_UNUSED(matchedName);
+			cand.item.matchedExample = cand.matchedLibraryKey;
 		}
 	}
-	QRandomGenerator rng(m_seed ^ quint32((m_batch * 31 + group) * 2654435761u));
-	for (int i = 0; i < ready.size(); ++i) {
-		const double jitter = (rng.generateDouble() - 0.5) * 0.5;
-		ready[i].item.score = (useVisual ? 0.5 * tags[i] + 0.5 * visuals[i] : tags[i]) + jitter;
-		ready[i].item.visual = useVisual && ready[i].visualScore >= 0;
-	}
-	std::stable_sort(ready.begin(), ready.end(), [](const Candidate &left, const Candidate &right) { return left.item.score > right.item.score; });
-	if (!m_taste.isEmpty() && ready.size() > 8) {
-		ready = ready.mid(0, qsizetype(std::ceil(ready.size() * batchShare(m_tuning.variety))));
+	std::stable_sort(pool.begin(), pool.end(), [](const Candidate &left, const Candidate &right) { return left.item.score > right.item.score; });
+
+	QList<Candidate> chosen;
+	if ((!m_taste.isEmpty() || seeded) && pool.size() > 6) {
+		const int emitLimit = std::min(MaxEmitPerBatch, std::max(std::min(6, int(pool.size())), int(std::ceil(pool.size() * batchKeepRatio(m_tuning.variety)))));
+		const int shortlistSize = std::min(int(pool.size()), std::max(emitLimit, (emitLimit * 3) / 2));
+		QList<DiverseCandidate> diverseInput;
+		diverseInput.reserve(shortlistSize);
+		for (int i = 0; i < shortlistSize; ++i) {
+			diverseInput.append({pool[i].item.key, pool[i].item.artist, pool[i].item.score, pool[i].vector});
+		}
+		const QList<int> indices = VisualTasteModel::selectDiverse(diverseInput, emitLimit, mmrLambda(m_tuning.variety), 2);
+		chosen.reserve(indices.size());
+		for (int idx : indices) {
+			chosen.append(pool[idx]);
+		}
+	} else {
+		chosen = std::move(pool);
 	}
 
 	QList<DiscoveryItem> items;
-	for (const auto &candidate : ready) {
-		bool duplicate = false;
-		for (const auto &shown : m_shownFingerprints) {
-			duplicate = duplicate || candidate.fingerprint.sameImage(shown); // Another source may have streamed it meanwhile.
-		}
-		if (duplicate) {
+	for (auto &candidate : chosen) {
+		if (isShownFingerprintDuplicate(candidate.fingerprint)) {
 			continue;
 		}
+		candidate.item.matches = m_taste.matches(candidate.item.image->tagsString(), 3);
 		items.append(candidate.item);
 		m_batchVisual += candidate.item.visual ? 1 : 0;
-		items.last().matches = m_taste.matches(candidate.item.image->tagsString(), 3);
-		m_shown.insert(candidate.item.key, candidate.item.image);
+		recordShownImage(candidate.item.key, candidate.item.image, candidate.vector);
 		m_shownQueries.insert(candidate.item.key, candidate.query);
 		for (const QString &tag : candidate.query) {
 			m_feedback[tag].shown += 1;
 		}
-		m_shownFingerprints.append(candidate.fingerprint);
+		recordShownFingerprint(candidate.fingerprint);
 		const QString md5 = candidate.item.image->md5().toLower();
 		if (!md5.isEmpty()) {
 			m_shownMd5.insert(md5);
 		}
-		// Counted as seen when the next batch is asked for (fetchMore), not now: a batch that was only
-		// loaded, never looked through, keeps its place in the repeat window. Every picture here was
-		// fully loaded: its preview is required above.
-		m_pendingSeen.append({candidate.item.key, md5});
+		QStringList postTags;
+		QSet<QString> uniq;
+		for (const QString &raw : candidate.item.image->tagsString()) {
+			const QString norm = TasteProfile::normalize(raw);
+			if (!norm.isEmpty() && !TasteProfile::isMetaTag(norm) && !uniq.contains(norm)) {
+				uniq.insert(norm);
+				postTags.append(norm);
+			}
+		}
+		m_pendingSeen.append({candidate.item.key, md5, std::move(postTags)});
 	}
 	pruneSeen();
 	if (!items.isEmpty()) {
@@ -1191,10 +1455,7 @@ void DiscoveryFeed::finishIfIdle()
 	if (!m_busy) {
 		return;
 	}
-	// One slow source must not hold the whole feed (it used to: every tenth batch waited 5 to 25 s for a
-	// throttled or rate-limited source while the others had answered within a second or two). Once something
-	// arrived and was shown, requests that are in a rate-limit wait or have been out too long are let go:
-	// they keep loading, show their pictures when they answer, and their source is skipped until then.
+	// One slow source must not hold the whole feed: once something arrived, slow or rate-limited pages detach.
 	if (m_roundFinished > 0) {
 		const bool settled = m_roundClock.elapsed() >= m_timing.settle;
 		for (auto it = m_pages.constBegin(); it != m_pages.constEnd(); ++it) {
@@ -1205,9 +1466,16 @@ void DiscoveryFeed::finishIfIdle()
 			}
 		}
 	}
-	// Requests are let go of even while previews are still loading, so a round that runs into its time limit
-	// on a slow preview does not also drop (and rest) sources that were merely slow.
-	if (m_groups.isEmpty() && m_pages.size() == m_detached.size()) {
+	bool allCandidatesDone = m_previewQueue.isEmpty() && m_loaders.isEmpty();
+	if (allCandidatesDone) {
+		for (auto it = m_candidates.constBegin(); it != m_candidates.constEnd(); ++it) {
+			if (!it->done && !it->dropped) {
+				allCandidatesDone = false;
+				break;
+			}
+		}
+	}
+	if (allCandidatesDone && m_pages.size() == m_detached.size()) {
 		finishBatch();
 	}
 }
@@ -1263,10 +1531,8 @@ void DiscoveryFeed::finishBatch(End end)
 	}
 	m_loaders.clear();
 	m_previewQueue.clear();
-	// Timed out: show what is ready rather than waiting on the slowest source.
-	for (const int group : m_groups.keys()) {
-		emitGroup(group, true);
-	}
+	// Pool all finished candidates of this round (or ready ones on timeout) into one diverse ranked batch.
+	flushPool(end != End::Done);
 	m_candidates.clear();
 	if (m_backgroundChanged) {
 		m_backgroundChanged = false;
@@ -1274,7 +1540,7 @@ void DiscoveryFeed::finishBatch(End end)
 	}
 	saveState();
 
-	const QString visual = m_encoder == nullptr ? QStringLiteral("off") : (m_visualSeeds.isEmpty() ? QStringLiteral("on, but no rated Library picture is indexed") : QStringLiteral("on, %1 rated Library pictures").arg(m_visualSeeds.size()));
+	const QString visual = m_encoder == nullptr ? QStringLiteral("off") : (!m_visualModel.isActive() ? QStringLiteral("on, but no rated Library picture is indexed") : QStringLiteral("on, %1 rated pictures in %2 visual clusters").arg(m_visualModel.positiveCount()).arg(m_visualModel.clusters().size()));
 	log(QStringLiteral("Discover: batch %1 showed %2 pictures, %3 ranked by look too (local AI %4)").arg(m_batch).arg(m_batchEmitted).arg(m_batchVisual).arg(visual), Logger::Info);
 	// A round that only showed a late answer was not asked for: an empty one says nothing about the feed.
 	const bool late = m_lateRound;

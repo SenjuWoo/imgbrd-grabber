@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonObject>
 #include <QPainter>
@@ -490,4 +491,74 @@ TEST_CASE("Library merges duplicates and lists unrated pictures", "[library]")
 	REQUIRE(store.unratedKeys() == QStringList { lone });
 	REQUIRE(store.setNotes(lone, "keep"));
 	REQUIRE(store.unratedKeys().isEmpty());
+}
+
+TEST_CASE("LibraryStore entriesMetadata omits thumbnail blobs while preserving all metadata", "[library]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = profile->getSites().value("danbooru.donmai.us");
+	REQUIRE(site != nullptr);
+	LibraryStore store(directory.filePath("meta.sqlite"));
+	REQUIRE(store.isReady());
+	Image image(site, {{"id", "42"}, {"md5", QString(32, '4')}, {"file_url", "https://cdn.test/42.png"}, {"tags", "forest sky"}}, profile.data());
+	image.setPreviewImage(paintedPicture(120, 90, Qt::cyan));
+	const QString key = store.saveImage(image);
+	REQUIRE_FALSE(key.isEmpty());
+	REQUIRE(store.setFavorite(key, true));
+	REQUIRE(store.setNotes(key, "fast load check"));
+
+	const auto full = store.entries();
+	const auto meta = store.entriesMetadata();
+	REQUIRE(full.size() == 1);
+	REQUIRE(meta.size() == 1);
+	REQUIRE_FALSE(full.first().thumbnail.isEmpty());
+	REQUIRE(meta.first().thumbnail.isEmpty());
+	REQUIRE(meta.first().key == full.first().key);
+	REQUIRE(meta.first().favorite == full.first().favorite);
+	REQUIRE(meta.first().notes == full.first().notes);
+	REQUIRE(meta.first().image == full.first().image);
+	REQUIRE_FALSE(store.thumbnail(key).isEmpty());
+}
+
+TEST_CASE("LibraryStore entriesMetadata benchmark on real Library", "[.][perf]")
+{
+	const QString dbPath = qEnvironmentVariable("GRABBER_AI_BENCH_DB");
+	if (dbPath.isEmpty()) {
+		return;
+	}
+	QTemporaryDir tmp;
+	REQUIRE(tmp.isValid());
+	const QString dbCopy = tmp.filePath("library.sqlite");
+	REQUIRE(QFile::copy(dbPath, dbCopy));
+	LibraryStore store(dbCopy);
+	REQUIRE(store.isReady());
+
+	QElapsedTimer timer;
+	// Warm SQLite page cache then time metadata-only vs full BLOB read.
+	Q_UNUSED(store.entriesMetadata());
+	timer.start();
+	const auto full = store.entries();
+	const qint64 fullMs = timer.elapsed();
+
+	timer.restart();
+	const auto meta = store.entriesMetadata();
+	const qint64 metaMs = timer.elapsed();
+
+	size_t fullBlobBytes = 0, metaBlobBytes = 0;
+	for (const auto &e : full) {
+		fullBlobBytes += size_t(e.thumbnail.size());
+	}
+	for (const auto &e : meta) {
+		metaBlobBytes += size_t(e.thumbnail.size());
+	}
+	WARN("entries(): " << full.size() << " rows in " << fullMs << "ms (" << (fullBlobBytes / (1024 * 1024)) << " MiB blobs); entriesMetadata(): " << meta.size() << " rows in " << metaMs << "ms (" << metaBlobBytes << " B blobs)");
+	REQUIRE(meta.size() == full.size());
+	REQUIRE(metaMs < fullMs);
+	REQUIRE(metaBlobBytes == 0);
+	for (int i = 0; i < meta.size(); ++i) {
+		REQUIRE(meta[i].key == full[i].key);
+		REQUIRE(meta[i].thumbnail.isEmpty());
+	}
 }

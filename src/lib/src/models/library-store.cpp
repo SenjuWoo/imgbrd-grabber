@@ -332,7 +332,7 @@ QString LibraryStore::matchingKey(const Image &image)
 	return !same.isEmpty() && !entry(same).image.value("website").toString().isEmpty() ? same : key;
 }
 
-QList<LibraryEntry> LibraryStore::entries(qint64 collection)
+QList<LibraryEntry> LibraryStore::loadEntries(qint64 collection, bool includeThumbnails)
 {
 	QList<LibraryEntry> result;
 	if (!m_ready) {
@@ -340,8 +340,10 @@ QList<LibraryEntry> LibraryStore::entries(qint64 collection)
 	}
 	QSqlQuery query(m_database);
 	const QString scope = collection > 0 ? "m" : "i";
-	QString sql = "SELECT i.key,i.metadata,i.thumbnail," + scope + ".liked," + scope + ".favorite," + scope + ".notes,i.saved_at,"
-		"(SELECT count(*) FROM members WHERE image_key=i.key) FROM images i";
+	QString sql = "SELECT i.key,i.metadata," + QString(includeThumbnails ? "i.thumbnail," : "")
+		+ scope + ".liked," + scope + ".favorite," + scope + ".notes,i.saved_at,"
+		"coalesce(mc.cnt,0) FROM images i "
+		"LEFT JOIN (SELECT image_key,count(*) AS cnt FROM members GROUP BY image_key) mc ON mc.image_key=i.key";
 	if (collection > 0) {
 		sql += " JOIN members m ON m.image_key=i.key WHERE m.collection_id=?";
 	}
@@ -354,9 +356,18 @@ QList<LibraryEntry> LibraryStore::entries(qint64 collection)
 		m_error = query.lastError().text();
 		return result;
 	}
+	const int offset = includeThumbnails ? 1 : 0;
 	while (query.next()) {
-		result.append({ query.value(0).toString(), QJsonDocument::fromJson(query.value(1).toByteArray()).object(),
-						query.value(2).toByteArray(), query.value(3).toBool(), query.value(4).toBool(), query.value(5).toString(), query.value(6).toString(), query.value(7).toInt() });
+		result.append({
+			query.value(0).toString(),
+			QJsonDocument::fromJson(query.value(1).toByteArray()).object(),
+			includeThumbnails ? query.value(2).toByteArray() : QByteArray(),
+			query.value(2 + offset).toBool(),
+			query.value(3 + offset).toBool(),
+			query.value(4 + offset).toString(),
+			query.value(5 + offset).toString(),
+			query.value(6 + offset).toInt(),
+		});
 	}
 	query.finish();
 	QHash<QString, int> indexes;
@@ -374,6 +385,16 @@ QList<LibraryEntry> LibraryStore::entries(qint64 collection)
 		m_error = query.lastError().text();
 	}
 	return result;
+}
+
+QList<LibraryEntry> LibraryStore::entries(qint64 collection)
+{
+	return loadEntries(collection, true);
+}
+
+QList<LibraryEntry> LibraryStore::entriesMetadata(qint64 collection)
+{
+	return loadEntries(collection, false);
 }
 
 QList<LibraryEntry> LibraryStore::ratedEntries(qint64 collection)

@@ -1,5 +1,6 @@
 #include <QColor>
 #include <QCryptographicHash>
+#include <QDataStream>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -7,6 +8,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QPixmap>
 #include <QScopedPointer>
 #include <QSettings>
@@ -40,34 +42,69 @@ namespace
 		return key;
 	}
 
-	QJsonArray vectorFixture()
+	QVector<float> vectorFixture()
 	{
-		QJsonArray vector;
-		for (int i = 0; i < 512; ++i) {
-			vector.append(i == 0 ? 1.0 : 0.0);
-		}
+		QVector<float> vector(LibraryImageEncoder::embeddingSize(), 0.0f);
+		vector[0] = 1.0f;
 		return vector;
 	}
 
-	QJsonObject cacheFixture(const LibraryEntry &entry)
+	QByteArray makeBinaryCacheBytes(const LibraryEntry &entry, const QString &modelId, const QString &modelSha, quint32 version, quint32 dim, const QString &thumbnailSha, const QVector<float> &vector, const QString &revision = {})
 	{
-		const QString digest = QString::fromLatin1(QCryptographicHash::hash(entry.thumbnail, QCryptographicHash::Sha256).toHex());
-		return {{"version", 1}, {"model", LibraryImageEncoder::modelId()}, {"model_sha256", LibraryImageEncoder::modelSha256()},
-			{"entries", QJsonObject {{entry.key, QJsonObject {{"thumbnail", digest}, {"vector", vectorFixture()}}}}}};
+		QByteArray bytes;
+		QDataStream stream(&bytes, QIODevice::WriteOnly);
+		stream.setVersion(QDataStream::Qt_6_0);
+		stream.setByteOrder(QDataStream::LittleEndian);
+		stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+		stream.writeRawData("GRBI", 4);
+		stream << version << dim << modelId.toUtf8() << modelSha.toUtf8() << quint32(1);
+		stream << entry.key.toUtf8() << revision.toUtf8() << thumbnailSha.toUtf8();
+		for (float value : vector) {
+			stream << value;
+		}
+		return bytes;
 	}
 
-	void writeCache(const QString &profilePath, const QByteArray &bytes)
+	QByteArray makeValidBinaryCache(const LibraryEntry &entry, const QString &revision = {})
 	{
-		const QString path = LibraryRecommendations::cachePath(profilePath);
+		const QString digest = QString::fromLatin1(QCryptographicHash::hash(entry.thumbnail, QCryptographicHash::Sha256).toHex());
+		return makeBinaryCacheBytes(entry, LibraryImageEncoder::modelId(), LibraryImageEncoder::modelSha256(), 2, quint32(LibraryImageEncoder::embeddingSize()), digest, vectorFixture(), revision);
+	}
+
+	QHash<QString, QString> readBinaryRevisions(const QByteArray &bytes)
+	{
+		QDataStream stream(bytes);
+		stream.setVersion(QDataStream::Qt_6_0);
+		stream.setByteOrder(QDataStream::LittleEndian);
+		stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+		char magic[4]{};
+		REQUIRE(stream.readRawData(magic, 4) == 4);
+		REQUIRE(QByteArray(magic, 4) == "GRBI");
+		quint32 version = 0, dim = 0, count = 0;
+		QByteArray modelIdBytes, modelShaBytes;
+		stream >> version >> dim >> modelIdBytes >> modelShaBytes >> count;
+		REQUIRE(version == 2);
+		REQUIRE(int(dim) == LibraryImageEncoder::embeddingSize());
+		QHash<QString, QString> revisions;
+		for (quint32 i = 0; i < count; ++i) {
+			QByteArray keyBytes, revBytes, fpBytes;
+			stream >> keyBytes >> revBytes >> fpBytes;
+			for (quint32 d = 0; d < dim; ++d) {
+				float dummy = 0;
+				stream >> dummy;
+			}
+			revisions.insert(QString::fromUtf8(keyBytes), QString::fromUtf8(revBytes));
+		}
+		REQUIRE(stream.status() == QDataStream::Ok);
+		return revisions;
+	}
+
+	void writeFile(const QString &path, const QByteArray &bytes)
+	{
 		REQUIRE(QDir().mkpath(QFileInfo(path).absolutePath()));
 		QFile file(path);
 		REQUIRE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
 		REQUIRE(file.write(bytes) == bytes.size());
-	}
-
-	void writeCache(const QString &profilePath, const QJsonObject &root)
-	{
-		writeCache(profilePath, QJsonDocument(root).toJson(QJsonDocument::Compact));
 	}
 
 	QByteArray fileBytes(const QString &path)
@@ -80,53 +117,59 @@ namespace
 	const QDate Day(2026, 10, 5);
 }
 
-TEST_CASE("Local AI cache accepts only current model provenance and valid thumbnail vectors", "[library][recommendations][index]")
+TEST_CASE("Local AI binary cache accepts only current model provenance and valid thumbnail vectors", "[library][recommendations][index]")
 {
 	QTemporaryDir directory;
 	REQUIRE(directory.isValid());
 	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
 	profile->getSettings()->setValue("recommendations/localEnabled", false);
 	const QString key = savePicture(profile.data(), "10");
-	auto root = cacheFixture(profile->library()->entry(key));
-	auto records = root["entries"].toObject();
-	auto record = records[key].toObject();
-	auto vector = record["vector"].toArray();
+	const auto entry = profile->library()->entry(key);
+	const QString digest = QString::fromLatin1(QCryptographicHash::hash(entry.thumbnail, QCryptographicHash::Sha256).toHex());
+	QString modelId = LibraryImageEncoder::modelId();
+	QString modelSha = LibraryImageEncoder::modelSha256();
+	quint32 version = 2;
+	quint32 dim = quint32(LibraryImageEncoder::embeddingSize());
+	QString thumbSha = digest;
+	QString revision;
+	QVector<float> vector = vectorFixture();
 	int expected = 0;
-	SECTION("A current valid cache is reused")
+
+	SECTION("A current valid binary cache is reused")
 	{
 		expected = 1;
 	}
 	SECTION("A different model is rejected")
 	{
-		root["model"] = "different-model";
+		modelId = "different-model";
 	}
 	SECTION("A different model checksum is rejected")
 	{
-		root["model_sha256"] = QString(64, '0');
+		modelSha = QString(64, '0');
 	}
-	SECTION("A newer cache format is rejected")
+	SECTION("A different cache format version is rejected")
 	{
-		root["version"] = 2;
+		version = 99;
 	}
-	SECTION("A different thumbnail is rejected")
+	SECTION("A different thumbnail digest is rejected")
 	{
-		record["thumbnail"] = QString(64, '0');
+		thumbSha = QString(64, '0');
 	}
 	SECTION("A saved revision of the current preview is reused")
 	{
-		record["revision"] = profile->library()->thumbnailRevisions().value(key);
-		REQUIRE_FALSE(record["revision"].toString().isEmpty());
+		revision = profile->library()->thumbnailRevisions().value(key);
+		REQUIRE_FALSE(revision.isEmpty());
 		expected = 1;
 	}
 	SECTION("A stale revision is checked against the current preview")
 	{
-		record["revision"] = "2000-01-01T00:00:00.000Z|1";
+		revision = "2000-01-01T00:00:00.000Z|1";
 		expected = 1;
 	}
 	SECTION("A stale revision of a different preview is rejected")
 	{
-		record["revision"] = "2000-01-01T00:00:00.000Z|1";
-		record["thumbnail"] = QString(64, '0');
+		revision = "2000-01-01T00:00:00.000Z|1";
+		thumbSha = QString(64, '0');
 	}
 	SECTION("A short vector is rejected")
 	{
@@ -134,24 +177,19 @@ TEST_CASE("Local AI cache accepts only current model provenance and valid thumbn
 	}
 	SECTION("A zero vector is rejected")
 	{
-		vector[0] = 0.0;
+		vector[0] = 0.0f;
 	}
 	SECTION("An unnormalized vector is rejected")
 	{
-		vector[0] = 2.0;
+		vector[0] = 2.0f;
 	}
-	SECTION("A nonnumeric vector is rejected")
+	SECTION("NaN in vector is rejected")
 	{
-		vector[0] = "1";
+		vector[0] = std::numeric_limits<float>::quiet_NaN();
 	}
-	SECTION("Float overflow is rejected")
-	{
-		vector[0] = 1e300;
-	}
-	record["vector"] = vector;
-	records[key] = record;
-	root["entries"] = records;
-	writeCache(directory.path(), root);
+
+	const QByteArray bytes = makeBinaryCacheBytes(entry, modelId, modelSha, version, dim, thumbSha, vector, revision);
+	writeFile(LibraryRecommendations::cachePath(directory.path()), bytes);
 	const auto before = fileBytes(LibraryRecommendations::cachePath(directory.path()));
 	{
 		LibraryRecommendations recommendations(profile.data());
@@ -168,14 +206,38 @@ TEST_CASE("Malformed local AI cache is preserved without claiming any indexed pi
 	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
 	profile->getSettings()->setValue("recommendations/localEnabled", false);
 	savePicture(profile.data(), "11");
-	const QByteArray damaged("not a JSON cache");
-	writeCache(directory.path(), damaged);
+	const QByteArray damaged("not a binary index");
+	writeFile(LibraryRecommendations::cachePath(directory.path()), damaged);
 	{
 		LibraryRecommendations recommendations(profile.data());
 		REQUIRE(recommendations.indexedCount() == 0);
 		REQUIRE_FALSE(recommendations.busy());
 	}
 	REQUIRE(fileBytes(LibraryRecommendations::cachePath(directory.path())) == damaged);
+}
+
+TEST_CASE("Legacy JSON index matching current model is still readable when binary index is absent", "[library][recommendations][index]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	profile->getSettings()->setValue("recommendations/localEnabled", false);
+	const QString key = savePicture(profile.data(), "15");
+	const auto entry = profile->library()->entry(key);
+	const QString digest = QString::fromLatin1(QCryptographicHash::hash(entry.thumbnail, QCryptographicHash::Sha256).toHex());
+	QJsonArray vec;
+	for (float value : vectorFixture()) {
+		vec.append(double(value));
+	}
+	const QJsonObject root {
+		{"version", 1},
+		{"model", LibraryImageEncoder::modelId()},
+		{"model_sha256", LibraryImageEncoder::modelSha256()},
+		{"entries", QJsonObject {{key, QJsonObject {{"thumbnail", digest}, {"vector", vec}}}}},
+	};
+	writeFile(LibraryRecommendations::legacyCachePath(directory.path()), QJsonDocument(root).toJson(QJsonDocument::Compact));
+	LibraryRecommendations recommendations(profile.data());
+	REQUIRE(recommendations.indexedCount() == 1);
 }
 
 TEST_CASE("Preference changes keep indexed previews and changed previews invalidate them", "[library][recommendations][index]")
@@ -185,7 +247,7 @@ TEST_CASE("Preference changes keep indexed previews and changed previews invalid
 	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
 	profile->getSettings()->setValue("recommendations/localEnabled", false);
 	const QString key = savePicture(profile.data(), "12");
-	writeCache(directory.path(), cacheFixture(profile->library()->entry(key)));
+	writeFile(LibraryRecommendations::cachePath(directory.path()), makeValidBinaryCache(profile->library()->entry(key)));
 	LibraryRecommendations recommendations(profile.data());
 	REQUIRE(recommendations.indexedCount() == 1);
 	REQUIRE(profile->library()->setLiked(key, true));
@@ -255,10 +317,9 @@ TEST_CASE("Current thumbnail fingerprints reject stale vectors after external ca
 	const QString key = savePicture(profile.data(), "30");
 	REQUIRE(profile->library()->setFavorite(key, true));
 	savePicture(profile.data(), "31");
-	writeCache(directory.path(), cacheFixture(profile->library()->entry(key)));
+	writeFile(LibraryRecommendations::cachePath(directory.path()), makeValidBinaryCache(profile->library()->entry(key)));
 	LibraryRecommendations recommendations(profile.data());
 	REQUIRE(recommendations.recommendations(0, Day).visualSeeds == 1);
-	// This separate SQLite connection does not emit the Profile store's signals.
 	LibraryStore external(directory.filePath("library.sqlite"));
 	REQUIRE(external.isReady());
 	Site *site = profile->getSites().value("danbooru.donmai.us");
@@ -284,7 +345,7 @@ TEST_CASE("Missing model indexing fails promptly without changing catalog or sav
 	const QString key = savePicture(profile.data(), "40");
 	REQUIRE(profile->library()->setFavorite(key, true));
 	REQUIRE(profile->library()->setNotes(key, "Keep this note"));
-	writeCache(directory.path(), cacheFixture(profile->library()->entry(key)));
+	writeFile(LibraryRecommendations::cachePath(directory.path()), makeValidBinaryCache(profile->library()->entry(key)));
 	const auto catalog = fileBytes(directory.filePath("library.sqlite"));
 	const auto cache = fileBytes(LibraryRecommendations::cachePath(directory.path()));
 	LibraryRecommendations recommendations(profile.data());
@@ -327,7 +388,7 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 {
 	const QString model = qEnvironmentVariable("GRABBER_TEST_LOCAL_AI_MODEL");
 	if (model.isEmpty()) {
-		return; // Normal CI remains offline; parent supplies the verified model and runtime for this check.
+		return;
 	}
 	auto fileSha = [](const QString &path) {
 		QFile file(path);
@@ -351,7 +412,6 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 			loop.quit();
 		});
 		QObject::connect(&service, &LibraryRecommendations::changed, &loop, [&]() {
-			// A failed download has no indexFinished signal. Check after the successful download can start indexing.
 			QTimer::singleShot(0, &loop, [&]() {
 				if (!finished && !service.busy()) {
 					loop.quit();
@@ -376,8 +436,9 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 		REQUIRE(result.error.isEmpty());
 		REQUIRE(result.errors.isEmpty());
 		REQUIRE(result.failed == 0);
+		REQUIRE_FALSE(result.provider.isEmpty());
 		for (const auto &vector : result.vectors) {
-			REQUIRE(vector.size() == 512);
+			REQUIRE(vector.size() == LibraryImageEncoder::embeddingSize());
 			double norm = 0;
 			for (float value : vector) {
 				REQUIRE(std::isfinite(value));
@@ -434,14 +495,11 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 	REQUIRE(completed.reused == partial.indexed);
 	REQUIRE(completed.vectors.size() == 24);
 	{
-		// Saved digests carry the preview revision they were taken at, so the next start skips rehashing.
-		QFile cache(LibraryRecommendations::cachePath(directory.path()));
-		REQUIRE(cache.open(QIODevice::ReadOnly));
-		const auto saved = QJsonDocument::fromJson(cache.readAll()).object()["entries"].toObject();
 		const auto revisions = profile->library()->thumbnailRevisions();
-		REQUIRE(saved.size() == 24);
-		for (auto it = saved.constBegin(); it != saved.constEnd(); ++it) {
-			REQUIRE(it.value().toObject()["revision"].toString() == revisions.value(it.key()));
+		const auto savedRevs = readBinaryRevisions(fileBytes(LibraryRecommendations::cachePath(directory.path())));
+		REQUIRE(savedRevs.size() == 24);
+		for (auto it = savedRevs.constBegin(); it != savedRevs.constEnd(); ++it) {
+			REQUIRE(it.value() == revisions.value(it.key()));
 		}
 	}
 	const auto reused = run(service);
@@ -450,11 +508,10 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 	REQUIRE(reused.reused == 24);
 	REQUIRE(reused.vectors == completed.vectors);
 	REQUIRE(fileBytes(directory.filePath("library.sqlite")) == catalog);
-	REQUIRE_FALSE(profile->library()->entry(firstKey).liked); // A favorite replaces a like (one rating per picture).
+	REQUIRE_FALSE(profile->library()->entry(firstKey).liked);
 	REQUIRE(profile->library()->entry(firstKey).favorite);
 	REQUIRE(profile->library()->entry(firstKey).notes == "Preserve runtime-test preferences");
 	REQUIRE(fileSha(model) == LibraryImageEncoder::modelSha256());
-	// Closing the service must save completed inference even without delivering finished.
 	REQUIRE(QFile::remove(LibraryRecommendations::cachePath(directory.path())));
 	profile->getSettings()->setValue("recommendations/localEnabled", false);
 	int shutdownProgress = 0;
@@ -507,7 +564,6 @@ TEST_CASE("Real local AI retains cancelled work, resumes, reuses and optionally 
 	}
 }
 
-// Manual measurement on a copy of a real profile: GRABBER_PERF_PROFILE=<folder with library.sqlite and recommendations/>.
 TEST_CASE("LibraryRecommendations cost on a real profile copy", "[.][perf]")
 {
 	const QString directory = qEnvironmentVariable("GRABBER_PERF_PROFILE");
