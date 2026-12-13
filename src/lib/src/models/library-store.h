@@ -55,6 +55,8 @@ class LibraryStore : public QObject
 		bool backupTo(const QString &path);
 		bool restoreFrom(const QString &path);
 		QList<LibraryEntry> entries(qint64 collection = 0);
+		/** Metadata + rating + local paths of every entry without decoding/loading thumbnail BLOBs. */
+		QList<LibraryEntry> entriesMetadata(qint64 collection = 0);
 		/**
 		 * Liked or favorited pictures only, without thumbnails or local files: what a taste profile reads.
 		 * Loading the whole Library (metadata and previews of every picture) for each rating change was the
@@ -115,6 +117,7 @@ class LibraryStore : public QObject
 		QString storedPath(const QString &path) const;
 		QString resolvedPath(const QString &path) const;
 		void loadRatedIndex();
+		QList<LibraryEntry> loadEntries(qint64 collection, bool includeThumbnails);
 		bool mergeRows(const QString &into, const QString &from);
 		static QJsonObject foldLocalImport(QJsonObject local, const QJsonObject &other);
 		void loadVisualIndex();

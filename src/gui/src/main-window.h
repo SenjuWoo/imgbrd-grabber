@@ -33,13 +33,17 @@ class Favorite;
 class MonitoringCenter;
 class MonitorsTab;
 class NavRail;
+class QAction;
+class QActionGroup;
 class QDockWidget;
 class QSettings;
+class QShowEvent;
 class SettingsDock;
 class Site;
 class TabSelector;
 class Tag;
 class ThemeLoader;
+class QToolBar;
 
 class MainWindow : public QMainWindow
 {
@@ -109,6 +113,7 @@ class MainWindow : public QMainWindow
 		void initialLoginsFinished();
 		void tabContextMenuRequested(const QPoint &pos);
 		void showPage(const QString &id);
+		void resetWindowLayout();
 
 		// Drag & drop
 		void dragEnterEvent(QDragEnterEvent *event) override;
@@ -121,6 +126,8 @@ class MainWindow : public QMainWindow
 		void initialLoginsDone();
 		void syncChrome();
 		void setDocksShown(bool shown);
+		void showEvent(QShowEvent *event) override;
+		void ensureNavigationBar();
 
 	private:
 		Profile *m_profile;
@@ -149,6 +156,9 @@ class MainWindow : public QMainWindow
 		SettingsDock *m_settingsDock;
 		ThemeLoader *m_themeLoader;
 		NavRail *m_nav = nullptr;
+		QToolBar *m_navBar = nullptr;
+		QHash<QString, QAction*> m_pageActions;
+		bool m_ensuringNav = false;
 		QHash<QDockWidget*, bool> m_dockVisibility;
 		bool m_docksShown = true;
 		bool m_explicitStart = false;

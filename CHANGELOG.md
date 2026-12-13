@@ -2,6 +2,24 @@
 
 Release notes of Grabber Woo Edit, newest first. Upstream history: [Bionus/imgbrd-grabber releases](https://github.com/Bionus/imgbrd-grabber/releases).
 
+## 7.24.0
+
+### Fixed
+- **Window navigation lockup resolved.** Creating the navigation rail after `restoreState()` caused Qt 6.12 to drop the toolbar slot and collapse it over the menu bar, trapping sessions on Library or another saved page. The navigation rail is now registered before `restoreState()` with a layout self-heal guard, page-switch actions (`Alt+1` through `Alt+6`, Log) in the `View` menu, and *View ▸ Reset window layout*.
+- **Anonymous API refusals persist across restarts.** Sites whose anonymous API returned a refusal (such as `gelbooru.com` or `api.rule34.xxx` without credentials) remember those refused APIs across restarts, keyed by a hash of credentials and source order, until credentials change or login succeeds.
+
+### Changed
+- **Visual-first Discover taste engine.**
+  - Upgraded the local visual encoder from CLIP ViT-B/32 (512-dim) to **SigLIP 2** (`siglip2-base-patch16-224-uint8-v1`, 768-dim) on **ONNX Runtime DirectML (1.24.4)** with hardware DXGI adapter selection and automatic CPU fallback.
+  - Compact binary visual cache (`recommendations/index.bin`, `GRBI` v2) with mini-batched `VisualEncoder` inference directly from `QImage` (no PNG round-trips).
+  - New `VisualTasteModel`: background domain mean-centering, multi-cluster Spherical K-Means++ aesthetic prototypes, contrastive L2-regularized logistic regression over favorites/likes vs explicit hides (`recommendations/taste-negatives.bin`) and shown-and-skipped posts, and visual Maximal Marginal Relevance (MMR) reranking with a per-artist cap.
+  - Upgraded `TasteProfile`: cross-site tag-type inference across Library entries, full-post implicit CTR feedback modulation, source affinity weighting, structured artist/character/co-tag/exploration query allocation, and post quality priors.
+  - Round-level candidate pooling in `DiscoveryFeed` with calibrated `[0, 1]` scoring and stricter top ~20–42% conviction cuts (replacing per-page z-score 80% dumps and random noise), plus honest *Why this picture?* explanations.
+- **Lazy Library loading and bounded Discover caches.** `LibraryTab` loads metadata rows (`LibraryStore::entriesMetadata()`) without reading every thumbnail BLOB up front, decoding visible tiles on demand into an LRU cache. `DiscoveryFeed` bounds session image/vector caches (1,500) and indexes duplicate fingerprints across 4×16-level spatial/aspect buckets (4,000 cap).
+
+### Added
+- **More like this.** Right-clicking a picture in Discover or Library opens a focused discovery feed seeded by that picture's visual embedding and distinctive tags, with a banner and *Back to My Feed* control to return.
+
 ## 7.23.0
 
 ### Fixed

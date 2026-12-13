@@ -11,6 +11,7 @@
 #include "vendor/qcustomnetworkreply.h"
 
 QQueue<QString> CustomNetworkAccessManager::NextFiles;
+std::function<QString(const QUrl &)> CustomNetworkAccessManager::Responder;
 
 
 CustomNetworkAccessManager::CustomNetworkAccessManager(QObject *parent)
@@ -63,9 +64,16 @@ QNetworkReply *CustomNetworkAccessManager::makeTestReply(const QNetworkRequest &
 	const QString filename = request.url().fileName();
 	const QString ext = filename.contains('.') ? filename.mid(filename.lastIndexOf('.') + 1) : QStringLiteral("html");
 	const QString host = request.url().host();
-	QString path = "tests/resources/pages/" + host + "/" + md5 + "." + ext;
+	QString path;
+	if (CustomNetworkAccessManager::Responder) {
+		path = CustomNetworkAccessManager::Responder(request.url());
+	}
+	const bool viaResponder = !path.isEmpty();
+	if (path.isEmpty()) {
+		path = "tests/resources/pages/" + host + "/" + md5 + "." + ext;
+	}
 
-	const bool fromQueue = !CustomNetworkAccessManager::NextFiles.isEmpty();
+	const bool fromQueue = !viaResponder && !CustomNetworkAccessManager::NextFiles.isEmpty();
 	if (fromQueue) {
 		path = CustomNetworkAccessManager::NextFiles.dequeue();
 	}
@@ -77,7 +85,7 @@ QNetworkReply *CustomNetworkAccessManager::makeTestReply(const QNetworkRequest &
 
 	QFile f(path);
 	const bool opened = f.open(QFile::ReadOnly);
-	const bool logFilename = !opened || !fromQueue;
+	const bool logFilename = !opened || (!fromQueue && !viaResponder);
 	if (!opened) {
 		if (fromQueue) {
 			qDebug() << ("Test file not found: " + f.fileName() + " (" + request.url().toString() + ")");

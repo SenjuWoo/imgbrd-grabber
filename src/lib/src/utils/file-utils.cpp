@@ -119,6 +119,20 @@ bool safeWriteFile(const QString &filePath, const QByteArray &data, bool backup)
 	return file.commit();
 }
 
+bool safeWriteBinaryFile(const QString &filePath, const QByteArray &data)
+{
+	QSaveFile file(filePath);
+	file.setDirectWriteFallback(false);
+	if (!file.open(QIODevice::WriteOnly)) {
+		return false;
+	}
+	if (file.write(data) != data.size()) {
+		file.cancelWriting();
+		return false;
+	}
+	return file.commit();
+}
+
 bool ensureFileParent(const QString &filePath)
 {
 	const QString parentDir = QFileInfo(filePath).absolutePath();

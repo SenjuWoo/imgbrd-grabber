@@ -21,6 +21,7 @@ struct LibraryIndexResult
 {
 	int total = 0, indexed = 0, reused = 0, skipped = 0, failed = 0;
 	bool cancelled = false;
+	QString provider;
 	QString error;
 	QStringList errors;
 	QHash<QString, QVector<float>> vectors;
@@ -47,7 +48,9 @@ class LibraryRecommendations : public QObject
 		QSet<QString> hiddenKeys(qint64 scope) const;
 		void hide(const QString &key, qint64 scope);
 		void restoreHidden(qint64 scope);
+		/** Reads/writes compact binary index; tests can also inspect versioned binary format directly. */
 		static QString cachePath(const QString &profileDirectory);
+		static QString legacyCachePath(const QString &profileDirectory);
 
 	signals:
 		void changed();

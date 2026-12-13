@@ -304,6 +304,7 @@ LibraryTab::LibraryTab(Profile *profile, MainWindow *parent, DownloadQueue *down
 	m_stack = new QStackedWidget(content);
 	m_grid = new ImageGridView(m_stack);
 	m_grid->setObjectName("libraryGrid");
+	m_grid->gridModel()->setThumbnailProvider([this](const QString &key) { return m_store->thumbnail(key); });
 	m_grid->setActions({ImageGridView::Like, ImageGridView::Favorite, ImageGridView::Download});
 	m_grid->setDensity(density->currentIndex());
 	m_grid->setAccessibleName(tr("Library pictures"));
@@ -512,7 +513,7 @@ void LibraryTab::reload()
 
 	const QString search = m_search->text().trimmed();
 	const int preference = m_filter->currentIndex();
-	auto entries = m_store->entries(m_collection);
+	auto entries = m_store->entriesMetadata(m_collection);
 	QSet<QString> duplicates;
 	QSet<QString> unrated;
 	int duplicateExtras = 0;
@@ -657,7 +658,8 @@ QSharedPointer<Image> LibraryTab::restoreImage(const LibraryEntry &entry)
 		return {};
 	}
 	QPixmap thumbnail;
-	thumbnail.loadFromData(entry.thumbnail);
+	const QByteArray rawThumb = entry.thumbnail.isEmpty() ? m_store->thumbnail(entry.key) : entry.thumbnail;
+	thumbnail.loadFromData(rawThumb);
 	if (!thumbnail.isNull()) {
 		image->setPreviewImage(thumbnail);
 	}
@@ -872,6 +874,24 @@ void LibraryTab::imageMenu(const QStringList &selected, const QPoint &globalPosi
 	m_actions->addToMenu(&menu);
 	if (selected.size() == 1) {
 		menu.addAction(tr("View picture"), this, [this, key]() { openImage(key); });
+		menu.addAction(tr("More like this"), this, [this, key, entry]() {
+			auto image = restoreImage(entry);
+			if (!image) {
+				image = QSharedPointer<Image>::create(m_profile);
+				QList<Tag> imageTags;
+				for (const QString &raw : entry.tags()) {
+					imageTags.append(Tag(raw));
+				}
+				image->setTags(imageTags);
+				const QByteArray rawThumb = entry.thumbnail.isEmpty() ? m_store->thumbnail(entry.key) : entry.thumbnail;
+				QPixmap thumb;
+				thumb.loadFromData(rawThumb);
+				if (!thumb.isNull()) {
+					image->setPreviewImage(thumb);
+				}
+			}
+			emit moreLikeThisRequested(key, image);
+		});
 		const QUrl page(entry.image.value("page_url").toString());
 		if (page.isValid() && !page.host().isEmpty() && (page.scheme() == "http" || page.scheme() == "https")) {
 			menu.addAction(tr("Open source page"), this, [page]() { QDesktopServices::openUrl(page); });

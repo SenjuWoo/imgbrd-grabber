@@ -66,7 +66,7 @@ TEST_CASE("Background visual encoder embeds pictures with the real local model",
 		}
 		return dot;
 	};
-	REQUIRE(vectors["red"].size() == 512);
+	REQUIRE(vectors["red"].size() == LibraryImageEncoder::embeddingSize());
 	REQUIRE(cosine(vectors["red"], vectors["redder"]) > 0.9);
 	REQUIRE(cosine(vectors["red"], vectors["redder"]) > cosine(vectors["red"], vectors["blue"]));
 }

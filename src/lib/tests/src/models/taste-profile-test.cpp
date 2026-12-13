@@ -396,6 +396,55 @@ TEST_CASE("Taste tuning steers searches and scores", "[discover]")
 	}
 }
 
+TEST_CASE("Taste profile infers missing tag types, modulates by implicit CTR, prioritizes rated sources, and seeds More Like This", "[discover]")
+{
+	// rule34.us tags without types inherit artist/character types from typed Danbooru entries.
+	const QList<LibraryEntry> entries {
+		rated("1", "danbooru.donmai.us", {{"some_artist", "artist"}, {"heroine_x", "character"}, {"raincoat", "general"}}, true),
+		rated("2", "danbooru.donmai.us", {{"some_artist", "artist"}, {"moonlight", "general"}}, true),
+		rated("3", "rule34.us", {{"some_artist", "unknown"}, {"heroine_x", ""}, {"raincoat", "unknown"}}),
+	};
+	const QHash<QString, DiscoveryFeedback> tagFb {
+		{"raincoat", {80, 0}},
+		{"moonlight", {20, 8}},
+	};
+	const auto profile = TasteProfile::build(entries, {}, Now, {}, {}, tagFb);
+	REQUIRE(profile.info("some_artist").type == "artist");
+	REQUIRE(profile.info("heroine_x").type == "character");
+	// Implicit skip shrinkage pulls moonlight above similarly frequent raincoat.
+	REQUIRE(profile.weight("moonlight") > profile.weight("raincoat"));
+
+	// Source affinity strongly prefers rated sources over unrated ones in Familiar mode.
+	int ratedSourceQueries = 0;
+	for (quint32 s = 0; s < 30; ++s) {
+		TasteTuning fam;
+		fam.variety = TasteTuning::Familiar;
+		const auto famProfile = TasteProfile::build(entries, {}, Now, {}, fam);
+		for (const auto &q : famProfile.queries({"danbooru.donmai.us", "rule34.us", "unrated.test"}, 4, s)) {
+			if (q.website == "danbooru.donmai.us" || q.website == "rule34.us") {
+				++ratedSourceQueries;
+			}
+		}
+	}
+	REQUIRE(ratedSourceQueries >= 100);
+
+	// Seed queries prioritize distinctive tags over generic filler like 1girl/solo.
+	const auto seedQueries = profile.queriesForSeed({"1girl", "solo", "highres", "some_artist", "heroine_x", "moonlight"}, {"danbooru.donmai.us", "rule34.us"}, 4, 7);
+	REQUIRE(seedQueries.size() == 4);
+	for (const auto &q : seedQueries) {
+		REQUIRE_FALSE(q.tags.contains("1girl"));
+		REQUIRE_FALSE(q.tags.contains("solo"));
+		REQUIRE_FALSE(q.tags.contains("highres"));
+		REQUIRE(q.reason.contains("More like"));
+	}
+
+	// Quality & calibrated scores are smooth and bounded in [0, 1].
+	REQUIRE(TasteProfile::qualityScore(100) > TasteProfile::qualityScore(0));
+	REQUIRE(TasteProfile::qualityScore(-5) < TasteProfile::qualityScore(0));
+	REQUIRE(profile.calibratedScore({"some_artist", "moonlight"}) > profile.calibratedScore({"unrelated"}));
+	REQUIRE(profile.calibratedScore({"some_artist", "moonlight"}) <= 1.0);
+}
+
 // Developer aid: GRABBER_DIAG_PROFILE=<copy of a profile folder> lib-tests "[diag]" prints what Discover would search.
 TEST_CASE("Taste profile diagnostics for a profile copy", "[.][diag]")
 {

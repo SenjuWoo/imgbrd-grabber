@@ -10,6 +10,12 @@ An all-in-one image searcher, downloader and personal picture Library. Search do
 
 *Discover with generated demo artwork. Pictures stay clean until you select one; then ♥ Like, ★ Favorite, Download and Not interested appear on it.*
 
+## What's new in 7.24
+
+- **Reliable navigation.** Fixed a Qt 6.12 toolbar-state issue that could trap the window on a saved page with an inaccessible rail; added page shortcuts in the `View` menu and *View ▸ Reset window layout*.
+- **Smarter, GPU-accelerated recommendations.** Upgraded local AI to **SigLIP 2** (768-dim) on **ONNX Runtime DirectML** with hardware GPU acceleration and automatic CPU fallback, backed by a multi-cluster contrastive `VisualTasteModel`, source-affinity & implicit-feedback `TasteProfile`, round-level candidate pooling, MMR diversity with per-artist caps, and **More like this** discovery from any picture in Discover or Library.
+- **Faster & lighter.** Library loads metadata lazily without reading every thumbnail BLOB on refresh, Discover bounds session caches with indexed duplicate checks, and refused anonymous APIs stay skipped across restarts. Full notes in [CHANGELOG.md](CHANGELOG.md).
+
 ## What's new in 7.23
 
 - **Built for agents too.** `Grabber-cli source list --json`, JSON-only stdout with `-j`, clear exit codes, and a packaged `agent-skill/grabber-cli/SKILL.md` let any AI agent search, count, survey tags and download through Grabber without opening a window.
@@ -68,7 +74,7 @@ An all-in-one image searcher, downloader and personal picture Library. Search do
 ## What's new in 7.18
 
 - **Discover is the home page.** An endless, personal feed of *new* pictures from your selected sources. It searches with the real tags of what you like, favorites count three times as much as likes, recent ratings count a bit more, and every like, favorite or "Not interested" changes what comes next. Results stream in source by source and keep loading as you scroll.
-- **Smart visual matching (optional local AI).** One click downloads an 89 MB image model; Discover then also ranks pictures that *look* like your favorites, even when tags differ. Everything runs on your PC, nothing is uploaded.
+- **Smart visual matching (optional local AI).** One click downloads a ~90 MB SigLIP 2 image model; Discover then ranks pictures that *look* like your favorites, even when tags differ. Runs locally on DirectML GPU (with CPU fallback); nothing is uploaded.
 - **Your top picks.** Artists, characters and series you like most appear as chips at the top of Discover; one click opens a search.
 - **A faster, cleaner Library.** One endless grid instead of pages, Select all, and a selection bar with Like, Favorite, Collection, **Download**, **Save to folder…**, Find source and Remove. **Download all** grabs every original in the current view. A new **Possible duplicates** view groups the same picture saved from different sources.
 - **Search: Hide liked.** One checkbox hides pictures you already liked or favorited, including the same file from another site.

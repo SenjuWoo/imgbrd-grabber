@@ -24,6 +24,7 @@
 #include "discovery-feed.h"
 #include "main-window.h"
 #include "models/image.h"
+#include "models/library-image-encoder.h"
 #include "models/library-recommendations.h"
 #include "models/library-store.h"
 #include "models/profile.h"
@@ -132,6 +133,20 @@ HomeTab::HomeTab(Profile *profile, MainWindow *parent, DownloadQueue *downloadQu
 	m_chipsLayout->setSpacing(6);
 	layout->addWidget(m_chips);
 
+	m_seedBanner = new QFrame(this);
+	m_seedBanner->setObjectName("homeSeedBanner");
+	auto *seedLayout = new QHBoxLayout(m_seedBanner);
+	seedLayout->setContentsMargins(14, 8, 10, 8);
+	m_seedText = new QLabel(m_seedBanner);
+	m_seedText->setObjectName("homeSeedText");
+	m_seedText->setWordWrap(true);
+	auto *seedBack = new QPushButton(tr("Back to My Feed"), m_seedBanner);
+	seedBack->setObjectName("homeSeedBack");
+	seedLayout->addWidget(m_seedText, 1);
+	seedLayout->addWidget(seedBack);
+	m_seedBanner->hide();
+	layout->addWidget(m_seedBanner);
+
 	m_busy = new QProgressBar(this);
 	m_busy->setObjectName("homeBusy");
 	m_busy->setRange(0, 0);
@@ -170,9 +185,9 @@ HomeTab::HomeTab(Profile *profile, MainWindow *parent, DownloadQueue *downloadQu
 		"#homeEmpty { font-size: 12pt; color: %1; }"
 		"#homeRefresh, #homeTune, #homeMore, #homeChips QPushButton { border-radius: 15px; padding: 6px 14px; }"
 		"#homeChips QPushButton { padding: 4px 12px; }"
-		"#homeAiBanner { border-radius: 12px; background: rgba(%2, %3, %4, 30); border: 1px solid rgba(%2, %3, %4, 90); }"
+		"#homeAiBanner, #homeSeedBanner { border-radius: 12px; background: rgba(%2, %3, %4, 30); border: 1px solid rgba(%2, %3, %4, 90); }"
 		"#homeAiIcon { font-size: 16pt; background: transparent; }"
-		"#homeAiText { background: transparent; }"
+		"#homeAiText, #homeSeedText { background: transparent; }"
 		"#homeBusy { border: 0; background: transparent; }"
 		"#homeBusy::chunk { background: rgb(%2, %3, %4); }"
 	).arg(muted).arg(accent.red()).arg(accent.green()).arg(accent.blue()));
@@ -225,6 +240,14 @@ HomeTab::HomeTab(Profile *profile, MainWindow *parent, DownloadQueue *downloadQu
 		}
 	});
 	connect(m_aiEnable, &QPushButton::clicked, this, &HomeTab::enableAi);
+	connect(seedBack, &QPushButton::clicked, this, [this]() {
+		m_feed->clearSeedPicture();
+		refresh();
+	});
+	connect(m_feed, &DiscoveryFeed::seedChanged, this, [this]() {
+		updateSeedBanner();
+		updateHeader();
+	});
 	connect(dismiss, &QPushButton::clicked, this, [this]() {
 		m_profile->getSettings()->setValue("Discover/aiBannerDismissed", true);
 		updateAi();
@@ -291,6 +314,13 @@ HomeTab::~HomeTab()
 
 ImageGridView *HomeTab::grid() const { return m_grid; }
 DiscoveryFeed *HomeTab::feed() const { return m_feed; }
+LibraryRecommendations *HomeTab::recommendations() const { return m_recommendations; }
+
+void HomeTab::showSimilar(const QString &key, const QSharedPointer<Image> &image, const QVector<float> &vector)
+{
+	m_feed->setSeedPicture(key, image, vector);
+	refresh();
+}
 
 void HomeTab::hideEvent(QHideEvent *event)
 {
@@ -355,6 +385,12 @@ void HomeTab::updateHeader()
 {
 	const auto &taste = m_feed->taste();
 	const auto &tuning = m_feed->tuning();
+	if (m_feed->hasSeedPicture()) {
+		m_subtitle->setText(tr("More like: %1%2")
+			.arg(m_feed->seedLabel())
+			.arg(m_feed->visualActive() ? tr(" · visual & tag similarity") : tr(" · tag similarity")));
+		return;
+	}
 	const QString repeat = tuning.seenHours <= 0 ? tr("seen pictures never come back") : tr("seen pictures return after %1 h").arg(tuning.seenHours);
 	if (taste.isEmpty()) {
 		m_subtitle->setText(tr("Fresh pictures from your sources. Like ♥ or favorite ★ what you enjoy and Discover learns your taste. %1 · %n already seen", "", m_feed->seenCount()).arg(repeat));
@@ -371,6 +407,15 @@ void HomeTab::updateHeader()
 		text += tuning.variety == TasteTuning::Familiar ? tr(" · familiar picks") : tr(" · adventurous picks");
 	}
 	m_subtitle->setText(text + tr(" · favorites count 3× more · %1 · %n already seen", "", m_feed->seenCount()).arg(repeat));
+}
+
+void HomeTab::updateSeedBanner()
+{
+	const bool seeded = m_feed->hasSeedPicture();
+	m_seedBanner->setVisible(seeded);
+	if (seeded) {
+		m_seedText->setText(tr("<b>More like this:</b> %1").arg(m_feed->seedLabel().toHtmlEscaped()));
+	}
 }
 
 void HomeTab::updateChips()
@@ -458,8 +503,9 @@ void HomeTab::updateAi()
 	}
 	m_aiEnable->show();
 	const bool dismissed = settings->value("Discover/aiBannerDismissed", false).toBool();
+	const int modelMb = int(std::llround(double(LibraryImageEncoder::modelSize()) / (1024.0 * 1024.0)));
 	m_aiText->setText(tr("<b>Smarter picks with local AI.</b> Finds pictures that look like your favorites, even when tags differ. "
-		"Runs entirely on this PC; nothing is uploaded. One-time 89 MB download."));
+		"Runs entirely on this PC; nothing is uploaded. One-time %1 MB download.").arg(modelMb));
 	m_aiBanner->setVisible(!wanted && !dismissed && hasTaste);
 }
 
@@ -497,7 +543,9 @@ void HomeTab::addItems(const QList<DiscoveryItem> &items)
 			details.append(tr("Matches your taste: %1").arg(item.matches.join(", ")));
 		}
 		if (item.visual) {
-			details.append(tr("Looks like pictures you love"));
+			details.append(item.visualScore >= 0
+				? tr("Looks like pictures you love (%1% visual match)").arg(int(std::lround(item.visualScore * 100.0)))
+				: tr("Looks like pictures you love"));
 		}
 		const QSize size = item.image->size();
 		if (size.isValid() && !size.isEmpty()) {
@@ -650,6 +698,7 @@ void HomeTab::showMenu(const QStringList &keys, const QPoint &position)
 	menu.addAction(tr("Download"), this, [this, keys]() { triggerAction(ImageGridView::Download, keys); });
 	if (keys.size() == 1 && image) {
 		menu.addSeparator();
+		menu.addAction(tr("More like this"), this, [this, key, image]() { showSimilar(key, image, m_feed->cachedVector(key)); });
 		menu.addAction(tr("Why this picture?"), this, [this, key]() { explain(key); })->setEnabled(m_items.contains(key));
 		menu.addAction(tr("AI story…"), this, [this, image]() { StoryDialog(m_profile, image, this).exec(); });
 		QStringList best;
@@ -662,7 +711,7 @@ void HomeTab::showMenu(const QStringList &keys, const QPoint &position)
 			}
 		}
 		if (!best.isEmpty()) {
-			menu.addAction(tr("More like this: %1").arg(best.join(' ')), this, [this, best]() {
+			menu.addAction(tr("Search tags: %1").arg(best.join(' ')), this, [this, best]() {
 				emit searchRequested(best.join(' '));
 				if (m_mainWindow != nullptr) {
 					m_mainWindow->loadTag(best.join(' '), true, false);
@@ -701,10 +750,18 @@ void HomeTab::explain(const QString &key)
 		}
 		lines.append(tr("<b>Matches your taste:</b> %1").arg(parts.join(", ")));
 	}
-	if (item.visual) {
-		lines.append(tr("<b>Looks like</b> pictures you love (local AI)."));
+	if (!item.artist.isEmpty()) {
+		lines.append(tr("<b>Artist:</b> %1").arg(QString(item.artist).replace('_', ' ').toHtmlEscaped()));
 	}
-	lines.append(tr("<b>Score:</b> %1 (higher is a better match)").arg(item.score, 0, 'f', 2));
+	if (item.visual) {
+		lines.append(item.visualScore >= 0
+			? tr("<b>Visual match:</b> %1% (local AI aesthetic cluster).").arg(int(std::lround(item.visualScore * 100.0)))
+			: tr("<b>Looks like</b> pictures you love (local AI)."));
+	}
+	if (image->value() != 0) {
+		lines.append(tr("<b>Source score:</b> %1").arg(image->value()));
+	}
+	lines.append(tr("<b>Overall fit:</b> %1% (higher is a better match)").arg(int(std::lround(std::clamp(item.score, 0.0, 1.0) * 100.0))));
 	lines.append(tr("Change this with <i>Tune taste</i>, or hide it with <i>Not interested</i>."));
 	QMessageBox box(QMessageBox::Information, tr("Why this picture?"), lines.join("<br/>"), QMessageBox::Close, this);
 	box.setTextFormat(Qt::RichText);

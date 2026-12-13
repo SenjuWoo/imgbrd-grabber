@@ -2,8 +2,10 @@
 #include <QScopedPointer>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTimer>
 #include "custom-network-access-manager.h"
+#include "models/api/api.h"
 #include "models/profile.h"
 #include "models/site.h"
 #include "models/source.h"
@@ -243,4 +245,54 @@ TEST_CASE("Site login without credentials only skips field logins")
 	siteSettings.sync();
 	site->loadConfig();
 	REQUIRE(site->hasLoginCredentials());
+}
+
+TEST_CASE("Site persists anonymous API refusals across reloads until credentials change or login succeeds", "[site]")
+{
+	QTemporaryDir tmp;
+	REQUIRE(tmp.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(tmp.path()));
+	Site *site = profile->getSites().value("danbooru.donmai.us");
+	REQUIRE(site != nullptr);
+	site->setSetting("sources/usedefault", false, true);
+	site->setSetting("sources/source_1", "Xml", "Xml");
+	site->setSetting("sources/source_2", "Json", "Json");
+	site->loadConfig();
+
+	Api *xmlApi = nullptr;
+	for (Api *api : site->getApis()) {
+		if (api->getName() == "Xml") {
+			xmlApi = api;
+		}
+	}
+	REQUIRE(xmlApi != nullptr);
+	site->markAuthRefused(xmlApi);
+
+	{
+		const QScopedPointer<Profile> reopened(makeLibraryProfile(tmp.path()));
+		Site *reloaded = reopened->getSites().value("danbooru.donmai.us");
+		REQUIRE(reloaded != nullptr);
+		const auto apis = reloaded->getLoggedInApis();
+		REQUIRE_FALSE(apis.isEmpty());
+		REQUIRE(apis.first()->getName() != "Xml");
+
+		// Changing credentials clears the remembered refusal on reload.
+		reloaded->setSetting("auth/apiKey", "new-key", QString());
+		reloaded->syncSettings();
+		reloaded->loadConfig();
+		REQUIRE(reloaded->getLoggedInApis().first()->getName() == "Xml");
+
+		// Explicit mark followed by successful login clears persisted refusals.
+		Api *reloadedXml = nullptr;
+		for (Api *api : reloaded->getApis()) {
+			if (api->getName() == "Xml") {
+				reloadedXml = api;
+			}
+		}
+		REQUIRE(reloadedXml != nullptr);
+		reloaded->markAuthRefused(reloadedXml);
+		REQUIRE(reloaded->getLoggedInApis().first()->getName() != "Xml");
+		reloaded->loginFinished(Login::Result::Success);
+		REQUIRE(reloaded->getLoggedInApis().first()->getName() == "Xml");
+	}
 }

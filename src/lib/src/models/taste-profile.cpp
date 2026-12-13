@@ -139,6 +139,55 @@ namespace
 		return std::clamp(rate / FeedbackBaseline, 0.2, 4.0);
 	}
 
+	// Empirical Bayes post-impression CTR shrinkage used gently during taste weighting.
+	double implicitCtrMultiplier(const QHash<QString, DiscoveryFeedback> &tagFeedback, const QString &name)
+	{
+		const auto it = tagFeedback.constFind(name);
+		if (it == tagFeedback.constEnd() || it->shown <= 0) {
+			return 1.0;
+		}
+		constexpr double PriorRate = 0.08;
+		constexpr double PriorStrength = 8.0;
+		const double rate = (std::max(0.0, it->rated) + PriorRate * PriorStrength) / (std::max(0.0, it->shown) + PriorStrength);
+		return std::clamp(rate / PriorRate, 0.55, 1.35);
+	}
+
+	int typePriority(const QString &type)
+	{
+		if (type == QLatin1String("artist")) {
+			return 5;
+		}
+		if (type == QLatin1String("character")) {
+			return 4;
+		}
+		if (type == QLatin1String("copyright")) {
+			return 3;
+		}
+		if (type == QLatin1String("species")) {
+			return 2;
+		}
+		if (!type.isEmpty()) {
+			return 1;
+		}
+		return 0;
+	}
+
+	double sourceWeightForSite(const QString &website, const QHash<QString, double> &siteWeights, double totalRatedMass, int unratedCount, int variety)
+	{
+		if (totalRatedMass <= 0) {
+			return 1.0;
+		}
+		const double rated = siteWeights.value(website, 0.0);
+		if (rated > 0) {
+			return std::max(0.05, rated / totalRatedMass);
+		}
+		if (variety == TasteTuning::Familiar || unratedCount <= 0) {
+			return 0.0;
+		}
+		const double exploreTotal = variety == TasteTuning::Adventurous ? 0.20 : 0.08;
+		return exploreTotal / double(unratedCount);
+	}
+
 	QString weightedPick(const QHash<QString, double> &weights, QRandomGenerator &rng)
 	{
 		double total = 0;
@@ -591,7 +640,7 @@ QString TasteProfile::anyOf(const QString &engine, const QString &host, const QS
 	return {};
 }
 
-TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash<QString, double> &dislikedTags, const QDateTime &now, const TagBackground &background, const TasteTuning &tuning)
+TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash<QString, double> &dislikedTags, const QDateTime &now, const TagBackground &background, const TasteTuning &tuning, const QHash<QString, DiscoveryFeedback> &tagFeedback)
 {
 	TasteProfile profile;
 	profile.m_tuning = tuning;
@@ -602,11 +651,8 @@ TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash
 		double weight;
 		QList<RatedTag> tags;
 	};
-	QList<Seed> seeds;
-	QHash<QString, int> documentFrequency;
-	QHash<QString, double> termWeight;
-	QHash<QString, QString> types;
-	double totalWeight = 0;
+	QList<Seed> rawSeeds;
+	QHash<QString, QHash<QString, int>> typeCounts;
 	for (const auto &entry : entries) {
 		if (!entry.liked && !entry.favorite) {
 			continue;
@@ -618,25 +664,58 @@ TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash
 		if (!seed.website.isEmpty()) {
 			profile.m_siteWeights[seed.website] += weight;
 		}
-		if (seed.tags.isEmpty()) {
-			continue;
-		}
-		totalWeight += weight;
 		for (const auto &tag : seed.tags) {
+			if (!tag.type.isEmpty()) {
+				typeCounts[tag.name][tag.type] += 1;
+			}
+		}
+		if (!seed.tags.isEmpty()) {
+			rawSeeds.append(std::move(seed));
+		}
+	}
+	if (rawSeeds.isEmpty()) {
+		profile.applyTuning();
+		return profile;
+	}
+
+	// Cross-site tag type inference: fill missing/unknown tag types using consensus across other entries.
+	QHash<QString, QString> inferredTypes;
+	for (auto it = typeCounts.constBegin(); it != typeCounts.constEnd(); ++it) {
+		QString bestType;
+		int bestCount = -1;
+		for (auto t = it.value().constBegin(); t != it.value().constEnd(); ++t) {
+			if (t.value() > bestCount || (t.value() == bestCount && typePriority(t.key()) > typePriority(bestType))) {
+				bestCount = t.value();
+				bestType = t.key();
+			}
+		}
+		if (!bestType.isEmpty()) {
+			inferredTypes.insert(it.key(), bestType);
+		}
+	}
+
+	QList<Seed> seeds;
+	seeds.reserve(rawSeeds.size());
+	QHash<QString, int> documentFrequency;
+	QHash<QString, double> termWeight;
+	QHash<QString, QString> types;
+	double totalWeight = 0;
+	for (Seed &seed : rawSeeds) {
+		for (RatedTag &tag : seed.tags) {
+			if (tag.type.isEmpty()) {
+				tag.type = inferredTypes.value(tag.name);
+			}
 			++documentFrequency[tag.name];
-			termWeight[tag.name] += weight;
-			if (!tag.type.isEmpty() && types.value(tag.name).isEmpty()) {
+			termWeight[tag.name] += seed.weight;
+			if (!tag.type.isEmpty() && (types.value(tag.name).isEmpty() || typePriority(tag.type) > typePriority(types.value(tag.name)))) {
 				types.insert(tag.name, tag.type);
 			}
 			if (!seed.website.isEmpty()) {
-				profile.m_sites[tag.name][seed.website] += weight;
+				profile.m_sites[tag.name][seed.website] += seed.weight;
 			}
 		}
-		seeds.append(seed);
-	}
-	if (seeds.isEmpty()) {
-		profile.applyTuning();
-		return profile;
+		totalWeight += seed.weight;
+		seeds.append(std::move(seed));
 	}
 
 	const double documents = seeds.size();
@@ -663,10 +742,7 @@ TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash
 		}
 		if (!known) {
 			// The sources these ratings came from are not sampled yet (or not at all): weigh the tag by how
-			// often it was rated instead of dropping it. A taste profile that only knows tags of sampled
-			// sources stays empty for hours while Discover learns the sources, which is what "no taste
-			// detected" looked like.
-			// Ubiquitous liked tags still matter a little; one-off general tags are mostly noise.
+			// often it was rated instead of dropping it.
 			const bool singleton = documentFrequency.value(name) < 2 && !crossSiteType(type) && termWeight.value(name) < 3.0;
 			weight = termWeight.value(name) / totalWeight * (0.3 + inverse(name)) * typeBoost(type);
 			if (singleton) {
@@ -675,6 +751,9 @@ TasteProfile TasteProfile::build(const QList<LibraryEntry> &entries, const QHash
 			if (isGeneric(name)) {
 				weight *= 0.5;
 			}
+		}
+		if (weight > 0) {
+			weight *= implicitCtrMultiplier(tagFeedback, name);
 		}
 		profile.m_tags.insert(name, {name, type, weight, documentFrequency.value(name)});
 		strongest = std::max(strongest, weight);
@@ -801,6 +880,17 @@ bool TasteProfile::blocks(const QStringList &tags) const
 
 const TasteTuning &TasteProfile::tuning() const { return m_tuning; }
 
+double TasteProfile::qualityScore(int postScore, const QString &)
+{
+	if (postScore < 0) {
+		return std::clamp(0.45 * std::exp(double(postScore) / 5.0), 0.10, 0.45);
+	}
+	if (postScore == 0) {
+		return 0.48;
+	}
+	return std::clamp(0.48 + 0.52 * (1.0 - std::exp(-std::log1p(double(postScore)) / 3.2)), 0.48, 1.0);
+}
+
 double TasteProfile::score(const QStringList &tags) const
 {
 	if (m_norm <= 0) {
@@ -820,6 +910,15 @@ double TasteProfile::score(const QStringList &tags) const
 	}
 	// Today's focus outranks everything else that is merely close to the usual taste.
 	return unique.isEmpty() ? 0 : sum / (std::sqrt(double(unique.size())) * m_norm) + (focused ? 1.0 : 0.0);
+}
+
+double TasteProfile::calibratedScore(const QStringList &tags) const
+{
+	const double raw = score(tags);
+	if (raw <= -1.0) {
+		return 0.0;
+	}
+	return std::clamp(1.0 / (1.0 + std::exp(-4.5 * (raw - 0.12))), 0.0, 1.0);
 }
 
 QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int count, quint32 seed, const QHash<QString, DiscoveryFeedback> &feedback) const
@@ -843,36 +942,58 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 	}
 
 	const QSet<QString> selected(available.begin(), available.end());
-	// Familiar searches only the strongest tags; adventurous gives fainter ones a real chance.
 	const int variety = std::clamp(m_tuning.variety, int(TasteTuning::Familiar), int(TasteTuning::Adventurous));
+
+	// Global source affinity: strongly prefer sources with actual rated pictures; unrated sources get small exploration only.
+	double totalRatedMass = 0.0;
+	int unratedCount = 0;
+	for (const QString &src : available) {
+		const double w = m_siteWeights.value(src, 0.0);
+		if (w > 0) {
+			totalRatedMass += w;
+		} else {
+			++unratedCount;
+		}
+	}
+	QHash<QString, double> globalSourceAffinity;
+	for (const QString &src : available) {
+		const double w = sourceWeightForSite(src, m_siteWeights, totalRatedMass, unratedCount, variety);
+		if (w > 0) {
+			globalSourceAffinity.insert(src, w);
+		}
+	}
+
 	const int poolSize = std::array<int, 3> {12, QueryPool, 80}[variety];
 	const double exponent = std::array<double, 3> {3.0, 2.0, 1.0}[variety];
-	QList<QPair<double, QString>> eligible;
-	// Sources where a tag, under any of its names, was rated, then sources whose posts carry it.
-	auto ratedSites = [this, &selected](const QString &name) {
+	QList<QPair<double, QString>> artistCandidates, distinctiveCandidates, generalCandidates;
+
+	auto ratedSites = [this, &selected, &globalSourceAffinity, totalRatedMass](const QString &name) {
 		QHash<QString, double> sites;
 		const QStringList names = group(name);
 		for (const QString &member : names) {
-			const auto siteCounts = m_sites.value(member); // One copy: begin and end must come from the same hash.
+			const auto siteCounts = m_sites.value(member);
 			for (auto it = siteCounts.constBegin(); it != siteCounts.constEnd(); ++it) {
 				if (selected.contains(it.key())) {
-					sites[it.key()] += it.value();
+					sites[it.key()] += it.value() * (totalRatedMass > 0 ? std::max(0.15, globalSourceAffinity.value(it.key(), 0.15)) : 1.0);
 				}
 			}
 		}
 		for (const QString &member : names) {
-			const auto shares = m_variantShares.value(member); // One copy: begin and end must come from the same hash.
+			const auto shares = m_variantShares.value(member);
 			for (auto it = shares.constBegin(); it != shares.constEnd(); ++it) {
 				if (selected.contains(it.key()) && !sites.contains(it.key())) {
-					sites.insert(it.key(), 0.5);
+					const double aff = globalSourceAffinity.value(it.key(), 0.0);
+					if (aff > 0) {
+						sites.insert(it.key(), 0.35 * aff);
+					}
 				}
 			}
 		}
 		return sites;
 	};
+
 	for (const QString &name : sortedKeys(m_tags)) {
 		const auto &tag = m_tags[name];
-		// One search candidate per theme: other names of a learned tag are searched through it.
 		if (tag.weight <= 0.02 || !tag.sameAs.isEmpty() || isGeneric(name) || !queryable(name) || m_tuning.focus.contains(name)) {
 			continue;
 		}
@@ -883,19 +1004,43 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 		if (!onSelected && !crossSiteType(tag.type) && !m_pinned.contains(name)) {
 			continue;
 		}
-		eligible.append({std::pow(tag.weight, exponent) * typeBoost(tag.type) * feedbackBoost(feedback, name), name});
+		const double priority = std::pow(tag.weight, exponent) * typeBoost(tag.type) * feedbackBoost(feedback, name);
+		if (tag.type == QLatin1String("artist")) {
+			artistCandidates.append({priority, name});
+		} else if (tag.type == QLatin1String("character") || tag.type == QLatin1String("copyright") || tag.weight >= 0.45) {
+			distinctiveCandidates.append({priority, name});
+		} else {
+			generalCandidates.append({priority, name});
+		}
 	}
-	const auto byPriority = [](const auto &left, const auto &right) { return left.first != right.first ? left.first > right.first : left.second < right.second; };
-	std::sort(eligible.begin(), eligible.end(), byPriority);
-	QList<QPair<double, QString>> pool;
-	for (const auto &entry : eligible.mid(0, poolSize)) {
-		// Weighted sampling without replacement (Efraimidis-Spirakis).
-		pool.append({std::pow(std::max(1e-12, rng.generateDouble()), 1.0 / entry.first), entry.second});
-	}
-	std::sort(pool.begin(), pool.end(), byPriority);
 
-	// Today's focus takes most searches; learned tastes fill the rest.
-	QList<QPair<QString, bool>> picks;
+	const auto byPriority = [](const auto &left, const auto &right) {
+		return left.first != right.first ? left.first > right.first : left.second < right.second;
+	};
+	auto sampleBucket = [&](QList<QPair<double, QString>> &bucket, int limit) {
+		std::sort(bucket.begin(), bucket.end(), byPriority);
+		QList<QPair<double, QString>> sampled;
+		for (const auto &entry : bucket.mid(0, limit)) {
+			sampled.append({std::pow(std::max(1e-12, rng.generateDouble()), 1.0 / std::max(1e-6, entry.first)), entry.second});
+		}
+		std::sort(sampled.begin(), sampled.end(), byPriority);
+		QStringList out;
+		for (const auto &entry : sampled) {
+			out.append(entry.second);
+		}
+		return out;
+	};
+
+	QList<QPair<double, QString>> allEligible = artistCandidates + distinctiveCandidates + generalCandidates;
+	const QStringList allPool = sampleBucket(allEligible, poolSize);
+	const QStringList artistPool = sampleBucket(artistCandidates, std::max(4, poolSize / 2));
+	const QStringList distinctivePool = sampleBucket(distinctiveCandidates, poolSize);
+	const QStringList generalPool = sampleBucket(generalCandidates, poolSize);
+
+	enum class SlotKind { Focus, Artist, Distinctive, Pair, Explore };
+	struct PickSlot { QString tag; SlotKind kind; };
+	QList<PickSlot> picks;
+
 	QStringList focus;
 	for (const QString &name : m_tuning.focus) {
 		if (queryable(name) && !m_blocked.contains(name)) {
@@ -905,20 +1050,78 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 	std::shuffle(focus.begin(), focus.end(), rng);
 	const int focused = focus.isEmpty() ? 0 : std::max(1, (count * 3 + 4) / 5);
 	for (int i = 0; i < focused; ++i) {
-		picks.append({focus[i % focus.size()], true});
+		picks.append({focus[i % focus.size()], SlotKind::Focus});
 	}
-	for (const auto &entry : pool.mid(0, count - focused)) {
-		picks.append({entry.second, false});
+
+	const int rem = count - focused;
+	if (rem > 0) {
+		QSet<QString> usedPrimary;
+		int aIdx = 0, dIdx = 0, gIdx = 0, allIdx = 0;
+		auto nextUnique = [&](const QStringList &list, int &idx) -> QString {
+			while (idx < list.size()) {
+				const QString &cand = list[idx++];
+				if (!usedPrimary.contains(cand)) {
+					usedPrimary.insert(cand);
+					return cand;
+				}
+			}
+			return {};
+		};
+		if (rem >= 3) {
+			const int nArtist = artistPool.isEmpty() ? 0 : std::max(1, int(std::lround(rem * 0.28)));
+			const int nDistinct = distinctivePool.isEmpty() ? 0 : std::max(1, int(std::lround(rem * 0.32)));
+			const int nExplore = variety == TasteTuning::Familiar ? 0 : std::min(rem, int(std::lround(rem * (variety == TasteTuning::Adventurous ? 0.20 : 0.10))));
+			const int nPair = std::max(0, rem - nArtist - nDistinct - nExplore);
+			for (int i = 0; i < nArtist; ++i) {
+				const QString t = nextUnique(artistPool, aIdx);
+				if (!t.isEmpty()) {
+					picks.append({t, SlotKind::Artist});
+				}
+			}
+			for (int i = 0; i < nDistinct; ++i) {
+				const QString t = nextUnique(distinctivePool, dIdx);
+				if (!t.isEmpty()) {
+					picks.append({t, SlotKind::Distinctive});
+				}
+			}
+			for (int i = 0; i < nPair; ++i) {
+				QString t = nextUnique(allPool, allIdx);
+				if (t.isEmpty()) {
+					t = nextUnique(generalPool, gIdx);
+				}
+				if (!t.isEmpty()) {
+					picks.append({t, SlotKind::Pair});
+				}
+			}
+			for (int i = 0; i < nExplore; ++i) {
+				QString t = nextUnique(generalPool, gIdx);
+				if (t.isEmpty()) {
+					t = nextUnique(allPool, allIdx);
+				}
+				if (!t.isEmpty()) {
+					picks.append({t, SlotKind::Explore});
+				}
+			}
+		}
+		while (picks.size() < count) {
+			const QString t = nextUnique(allPool, allIdx);
+			if (t.isEmpty()) {
+				break;
+			}
+			picks.append({t, SlotKind::Distinctive});
+		}
 	}
 
 	for (const auto &pick : picks) {
-		const QString &primary = pick.first;
+		const QString &primary = pick.tag;
 		const auto tag = m_tags.value(primary);
 		QString website = weightedPick(ratedSites(primary), rng);
 		if (website.isEmpty()) {
+			website = weightedPick(globalSourceAffinity, rng);
+		}
+		if (website.isEmpty()) {
 			website = available[int(rng.bounded(quint32(available.size())))];
 		}
-		// Search the name this source uses: the one rated there, else the one its posts carry most.
 		QString searched = primary;
 		double evidence = 0;
 		for (const QString &member : group(primary)) {
@@ -928,26 +1131,100 @@ QList<DiscoveryQuery> TasteProfile::queries(const QStringList &sources, int coun
 				searched = member;
 			}
 		}
-		DiscoveryQuery query {website, {searched}, pick.second ? QCoreApplication::translate("TasteProfile", "Today's focus: %1").arg(primary) : QCoreApplication::translate("TasteProfile", "Because you like %1").arg(primary)};
-		const double pairChance = pick.second ? 0.4 : (crossSiteType(tag.type) ? 0.35 : 0.75);
+		DiscoveryQuery query {
+			website,
+			{searched},
+			pick.kind == SlotKind::Focus
+				? QCoreApplication::translate("TasteProfile", "Today's focus: %1").arg(primary)
+				: QCoreApplication::translate("TasteProfile", "Because you like %1").arg(primary)
+		};
+		const double pairChance = pick.kind == SlotKind::Focus ? 0.4
+			: pick.kind == SlotKind::Pair ? 0.90
+			: pick.kind == SlotKind::Explore ? 0.25
+			: (crossSiteType(tag.type) ? 0.30 : 0.70);
 		if (rng.generateDouble() < pairChance) {
 			QHash<QString, double> partners;
-			const auto cooccurring = m_cooccurrences.value(primary); // One copy: begin and end must come from the same hash.
+			const auto cooccurring = m_cooccurrences.value(primary);
 			for (auto it = cooccurring.constBegin(); it != cooccurring.constEnd(); ++it) {
 				const auto partner = m_tags.value(it.key());
-				// Partners must exist on the chosen source so both tags share one vocabulary.
-				if (partner.weight > 0.05 && partner.name != searched && !isGeneric(partner.name) && queryable(partner.name) && m_sites.value(partner.name).contains(website)
+				if (partner.weight > 0.05 && partner.name != searched && !isGeneric(partner.name) && queryable(partner.name)
+					&& m_sites.value(partner.name).contains(website)
 					&& !(tag.type == QLatin1String("artist") && partner.type == QLatin1String("artist"))) {
-					partners.insert(partner.name, it.value() * partner.weight * feedbackBoost(feedback, partner.name));
+					const double pmi = it.value() / std::sqrt(std::max(1e-4, tag.weight * partner.weight));
+					partners.insert(partner.name, pmi * partner.weight * feedbackBoost(feedback, partner.name));
 				}
 			}
 			const QString partner = weightedPick(partners, rng);
 			if (!partner.isEmpty()) {
 				query.tags.append(partner);
-				query.reason = pick.second ? QCoreApplication::translate("TasteProfile", "Today's focus: %1, with %2").arg(primary, partner) : QCoreApplication::translate("TasteProfile", "Because you like %1 and %2").arg(primary, partner);
+				query.reason = pick.kind == SlotKind::Focus
+					? QCoreApplication::translate("TasteProfile", "Today's focus: %1, with %2").arg(primary, partner)
+					: QCoreApplication::translate("TasteProfile", "Because you like %1 and %2").arg(primary, partner);
 			}
 		}
 		result.append(query);
+	}
+	return result;
+}
+
+QList<DiscoveryQuery> TasteProfile::queriesForSeed(const QStringList &seedTags, const QStringList &sources, int count, quint32 seed) const
+{
+	QList<DiscoveryQuery> result;
+	QStringList available = sources;
+	available.removeDuplicates();
+	available.removeAll(QString());
+	std::sort(available.begin(), available.end());
+	if (available.isEmpty() || count <= 0) {
+		return result;
+	}
+	QList<QPair<double, QString>> ranked;
+	QSet<QString> seen;
+	for (const QString &raw : seedTags) {
+		const QString name = normalize(raw);
+		if (name.isEmpty() || seen.contains(name) || isMetaTag(name) || isGeneric(name) || !queryable(name) || m_blocked.contains(name)) {
+			continue;
+		}
+		seen.insert(name);
+		const auto info = m_tags.value(name);
+		double prio = typeBoost(info.type);
+		if (info.weight > 0) {
+			prio *= (1.0 + info.weight);
+		}
+		ranked.append({prio, name});
+	}
+	std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+		return a.first != b.first ? a.first > b.first : a.second < b.second;
+	});
+	if (ranked.isEmpty()) {
+		return queries(available, count, seed);
+	}
+
+	QRandomGenerator rng(seed);
+	QHash<QString, double> sourceAffinity;
+	double totalMass = 0;
+	for (const QString &src : available) {
+		totalMass += m_siteWeights.value(src, 0.0);
+	}
+	for (const QString &src : available) {
+		sourceAffinity.insert(src, totalMass > 0 ? std::max(0.10, m_siteWeights.value(src, 0.0) / totalMass) : 1.0);
+	}
+
+	const int poolLen = std::min(8, int(ranked.size()));
+	for (int i = 0; i < count; ++i) {
+		const QString primary = ranked[i % poolLen].second;
+		QString website = weightedPick(sourceAffinity, rng);
+		if (website.isEmpty()) {
+			website = available[i % available.size()];
+		}
+		QStringList qTags {primary};
+		if (poolLen >= 2 && (i % 2 == 1 || !crossSiteType(m_tags.value(primary).type))) {
+			const int partnerIdx = (i + 1) % poolLen;
+			const QString partner = ranked[partnerIdx].second;
+			if (partner != primary && !(m_tags.value(primary).type == QLatin1String("artist") && m_tags.value(partner).type == QLatin1String("artist"))) {
+				qTags.append(partner);
+			}
+		}
+		result.append({website, qTags, QCoreApplication::translate("TasteProfile", "More like %1").arg(QString(primary).replace('_', ' '))});
 	}
 	return result;
 }
