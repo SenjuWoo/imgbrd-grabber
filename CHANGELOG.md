@@ -2,6 +2,12 @@
 
 Release notes of Grabber Woo Edit, newest first. Upstream history: [Bionus/imgbrd-grabber releases](https://github.com/Bionus/imgbrd-grabber/releases).
 
+## 7.25.0
+
+### Added
+- **Reset tag preferences.** *Tune taste* now has a soft reset that puts every tag back to Auto, for the More and Less lists the tag-only engine encouraged you to pile up. Tags you set to Never stay blocked, and what Discover learned from your Library is untouched, so the look of your pictures decides again without starting from zero.
+- **Reset taste.** A fresh start for the taste itself: Discover forgets the tags sampled from your sources, how often its searches were rated, the penalties hiding taught it and the visual dislikes, and clears every preference except the tags you marked Less or Never. Your Library ratings, focus and variety stay. Both actions ask first and spell out what they keep, and the tag table refreshes in place.
+
 ## 7.24.0
 
 ### Fixed

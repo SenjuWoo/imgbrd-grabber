@@ -862,6 +862,72 @@ TEST_CASE("The taste dialog explains Discover and edits focus, variety and tag p
 	REQUIRE(dialog.tuning().isNeutral());
 }
 
+TEST_CASE("Discover resets tag preferences softly and can start the taste over", "[library][home][discovery]")
+{
+	QTemporaryDir directory;
+	REQUIRE(directory.isValid());
+	const QScopedPointer<Profile> profile(makeLibraryProfile(directory.path()));
+	Site *site = jsonDanbooru(profile.data());
+	seedTagBackground(profile.data(), site->url());
+	saveRated(profile.data(), 801, QString(32, '8'), "forest", true);
+	saveRated(profile.data(), 802, QString(32, '9'), "forest river", false);
+
+	DiscoveryFeed feed(profile.data(), nullptr);
+	TasteTuning tuning = feed.tuning();
+	tuning.tags.insert("forest", TasteTuning::Never);
+	tuning.tags.insert("river", TasteTuning::Less);
+	tuning.tags.insert("lake", TasteTuning::More);
+	tuning.tags.insert("sunset", TasteTuning::Neutral);
+	tuning.focus = {"beach"};
+	tuning.variety = TasteTuning::Adventurous;
+	feed.setTuning(tuning);
+	REQUIRE_FALSE(feed.background().websites().isEmpty());
+
+	// The soft reset clears what the tag-only engine piled up, keeps the hard block and the tuning.
+	REQUIRE(feed.resetTagPreferences() == 3);
+	REQUIRE(feed.tuning().tags.value("forest") == TasteTuning::Never);
+	REQUIRE_FALSE(feed.tuning().tags.contains("river"));
+	REQUIRE_FALSE(feed.tuning().tags.contains("lake"));
+	REQUIRE_FALSE(feed.tuning().tags.contains("sunset"));
+	REQUIRE(feed.tuning().focus == QStringList({"beach"}));
+	REQUIRE(feed.tuning().variety == TasteTuning::Adventurous);
+	// The learned taste is untouched by it, and the reset survives a restart.
+	REQUIRE_FALSE(feed.background().websites().isEmpty());
+	{
+		DiscoveryFeed reloaded(profile.data(), nullptr);
+		REQUIRE(reloaded.tuning().tags.value("forest") == TasteTuning::Never);
+		REQUIRE_FALSE(reloaded.tuning().tags.contains("lake"));
+		REQUIRE(reloaded.tuning().variety == TasteTuning::Adventurous);
+	}
+
+	// A fresh taste keeps the tags marked Less or Never and forgets what was learned.
+	tuning = feed.tuning();
+	tuning.tags.insert("lake", TasteTuning::More);
+	tuning.tags.insert("river", TasteTuning::Less);
+	feed.setTuning(tuning);
+	REQUIRE(feed.resetTaste() == 1); // lake: river is Less and forest is Never
+	REQUIRE(feed.tuning().tags.value("forest") == TasteTuning::Never);
+	REQUIRE(feed.tuning().tags.value("river") == TasteTuning::Less);
+	REQUIRE_FALSE(feed.tuning().tags.contains("lake"));
+	REQUIRE(feed.background().websites().isEmpty());
+	REQUIRE(feed.feedback().isEmpty());
+	REQUIRE(feed.tagFeedback().isEmpty());
+	REQUIRE(feed.hiddenTags().isEmpty());
+	{
+		DiscoveryFeed reloaded(profile.data(), nullptr);
+		REQUIRE(reloaded.tuning().tags.value("forest") == TasteTuning::Never);
+		REQUIRE(reloaded.tuning().tags.value("river") == TasteTuning::Less);
+		REQUIRE_FALSE(reloaded.tuning().tags.contains("lake"));
+		REQUIRE(reloaded.background().websites().isEmpty());
+	}
+
+	// Both actions are in the dialog, next to the existing full reset.
+	DiscoverTasteDialog dialog(&feed);
+	REQUIRE(dialog.findChild<QPushButton*>("discoverResetPreferences") != nullptr);
+	REQUIRE(dialog.findChild<QPushButton*>("discoverResetTaste") != nullptr);
+	REQUIRE(dialog.findChild<QPushButton*>("discoverResetTuning") != nullptr);
+}
+
 TEST_CASE("Discover fills an empty feed again when it returns to the screen", "[library][home][discovery]")
 {
 	auto clearReplies = qScopeGuard([]() { CustomNetworkAccessManager::NextFiles.clear(); });

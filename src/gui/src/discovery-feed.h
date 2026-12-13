@@ -121,6 +121,17 @@ class DiscoveryFeed : public QObject
 		QString repeatHint() const;
 		/** Forgets every picture Discover has shown, so the feed starts fresh. */
 		void resetSeen();
+		/**
+		 * Puts every tag preference back to Auto, so the learned taste and the look of the pictures decide again.
+		 * Tags the user set to Never stay blocked. Returns how many preferences were cleared.
+		 */
+		int resetTagPreferences();
+		/**
+		 * Starts the taste over: forgets the tags sampled from the sources, the click-through counts, the
+		 * penalties hiding taught and the visual dislikes, and puts every preference back to Auto except the
+		 * tags marked Less or Never. Library ratings are untouched. Returns how many preferences were cleared.
+		 */
+		int resetTaste();
 		/** How long the feed waits, in milliseconds. Only tests change it. */
 		struct Timing
 		{

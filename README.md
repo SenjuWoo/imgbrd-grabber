@@ -10,6 +10,10 @@ An all-in-one image searcher, downloader and personal picture Library. Search do
 
 *Discover with generated demo artwork. Pictures stay clean until you select one; then ♥ Like, ★ Favorite, Download and Not interested appear on it.*
 
+## What's new in 7.25
+
+- **A clean slate for Discover.** *Tune taste* now offers **Reset tag preferences** (every tag back to Auto, so the look of your pictures decides again; tags you marked Never stay blocked) and **Reset taste** (a fresh start that forgets the tags sampled from your sources, the click-through counts and the visual dislikes, while keeping the tags you marked Less or Never and your Library ratings). Use them so a pile of old More/Less tags no longer steers the visual engine.
+
 ## What's new in 7.24
 
 - **Reliable navigation.** Fixed a Qt 6.12 toolbar-state issue that could trap the window on a saved page with an inaccessible rail; added page shortcuts in the `View` menu and *View ▸ Reset window layout*.
