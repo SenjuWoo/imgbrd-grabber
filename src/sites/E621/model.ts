@@ -205,9 +205,11 @@ export const source: ISource = {
                     wiki = wiki ? wiki.replace(/href="\/wiki_pages\/show_or_new\?title=([^"]+)"/g, 'href="$1"') : wiki;
                     return {
                         tags: Grabber.regexToTags('<li class="category-(?<typeId>[^"]+)">(?:\\s*<a class="wiki-link"[^>]* href="[^"]+">\\?</a>)?(?:\\s*<a[^>]* class="search-inc-tag">[^<]+</a>\\s*<a[^>]* class="search-exl-tag">[^<]+</a>)?\\s*<a[^>]* class="search-tag"\\s+[^>]*href="[^"]+"[^>]*>(?<name>[^<]+)</a>\\s*<span class="post-count">(?<count>[^<]+)</span>\\s*</li>|<li[^>]*\\sdata-name="(?<name_2>[^"]+)"[^>]*\\sdata-category="(?<type>[^"]+)"[^>]*\\sdata-count="(?<count_2>\\d+)"[^>]*>', src),
-                        images: Grabber.regexToImages('<article[^>]* id="[^"]*" class="[^"]*"\\s+data-id="(?<id>[^"]*)"\\s+data-has-sound="[^"]*"\\s+data-tags="(?<tags>[^"]*)"\\s+data-rating="(?<rating>[^"]*)"\\s+data-flags="(?<flags>[^"]*)"\\s+data-uploader-id="(?<creator_id>[^"]*)"(?:\\s+data-uploader="(?<author>[^"]*)")?\\s+[^>]*data-file-url="(?<file_url>[^"]*)"\\s+data-large-file-url="(?<sample_url>[^"]*)"\\s+data-preview-file-url="(?<preview_url>[^"]*)"', src).map(completeImage),
+                        images: Grabber.regexToImages('<article[^>]*\\sdata-id="(?<id>[^"]*)"\\s+data-flags="(?<flags>[^"]*)"\\s+data-tags="(?<tags>[^"]*)"\\s+data-rating="(?<rating>[^"]*)"\\s+data-file-ext="[^"]*"\\s+data-width="(?<width>[^"]*)"\\s+data-height="(?<height>[^"]*)"[^>]*\\sdata-uploader="(?<author>[^"]*)"\\s+data-uploader-id="(?<creator_id>[^"]*)"[^>]*\\sdata-md5="(?<md5>[^"]*)"\\s+data-preview-url="(?<preview_url>[^"]*)"[^>]*\\sdata-sample-url="(?<sample_url>[^"]*)"\\s+data-file-url="(?<file_url>[^"]*)"'
+                            + '|<article[^>]* id="[^"]*" class="[^"]*"\\s+data-id="(?<id_2>[^"]*)"\\s+data-has-sound="(?<flags_2>[^"]*)"\\s+data-tags="(?<tags_2>[^"]*)"\\s+data-rating="(?<rating_2>[^"]*)"\\s+data-flags="[^"]*"\\s+data-uploader-id="(?<creator_id_2>[^"]*)"(?:\\s+data-uploader="(?<author_2>[^"]*)")?\\s+[^>]*data-file-url="(?<file_url_2>[^"]*)"\\s+data-large-file-url="(?<sample_url_2>[^"]*)"\\s+data-preview-file-url="(?<preview_url_2>[^"]*)"', src).map(completeImage),
                         wiki,
-                        pageCount: Grabber.regexToConst("page", '>(?<page>\\d+)</(?:a|span)></li><li[^<]*><(?:a|span)[^>]*>(?:&gt;&gt;|<i class="[^"]+"></i>)<', src),
+                        pageCount: Grabber.regexToConst("page", '>(?<page>\\d+)</(?:a|span)></li><li[^<]*><(?:a|span)[^>]*>(?:&gt;&gt;|<i class="[^"]+"></i>)<', src)
+                            ?? Grabber.regexToConst("page", 'class="pagination[^"]*"[^>]*data-total="(?<page>\\d+)"', src),
                     };
                 },
             },
