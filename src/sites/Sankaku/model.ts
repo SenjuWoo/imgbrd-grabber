@@ -87,12 +87,26 @@ export const source: ISource = {
             auth: [],
             maxLimit: 200,
             search: {
-                url: (query: ISearchQuery, opts: IUrlOptions, previous: IPreviousSearch | undefined): IRequest => {
+                url: (query: ISearchQuery, opts: IUrlOptions, previous: IPreviousSearch | undefined): IRequest | IError => {
+                    const search = buildSearch(query.search);
+                    // idol.sankakucomplex.com answers from its web app's keyset API, paged by cursor;
+                    // the old iapi /posts endpoint only redirects anonymous requests to the login page.
+                    if (opts.baseUrl.indexOf("//idol.") !== -1) {
+                        if (query.page > 1 && !previous) {
+                            return { error: "You need valid previous page information to browse that far" };
+                        }
+                        const keysetUrl = "https://i.sankakuapi.com/v2/posts/keyset?lang=en&limit=" + Math.min(opts.limit, 100) + "&tags=" + encodeURIComponent(search);
+                        return {
+                            url: keysetUrl,
+                            headers: {
+                                Accept: "application/json",
+                            },
+                        };
+                    }
                     const baseUrl = opts.baseUrl
                         .replace("//chan.", "//capi-v2.")
                         .replace("//idol.", "//iapi.");
                     const pagePart = Grabber.pageUrl(query.page, previous, opts.loggedIn ? 1000 : 50, "page={page}", "prev={max}", "next={min-1}");
-                    const search = buildSearch(query.search);
                     const url = baseUrl + "/posts?lang=en&" + pagePart + "&limit=" + opts.limit + "&tags=" + encodeURIComponent(search);
                     return {
                         url,
@@ -101,10 +115,34 @@ export const source: ISource = {
                         },
                     };
                 },
-                parse: (src: string): IParsedSearch => {
-                    const data = JSON.parse(src);
-                    const images: IImage[] = data.map(buildImageFromJson);
-                    return { images };
+                parse: (src: string, statusCode: number, url: string = ""): IParsedSearch | IError => {
+                    let data: any;
+                    try {
+                        data = JSON.parse(src);
+                    } catch (e: any) {
+                        return { error: "Invalid JSON response" };
+                    }
+                    if (Array.isArray(data)) {
+                        const images: IImage[] = data.map(buildImageFromJson);
+                        return { images };
+                    }
+                    if (data && Array.isArray(data.data)) {
+                        const images: IImage[] = data.data
+                            .map(buildImageFromJson)
+                            .filter((img: IImage) => img.file_url || img.preview_url)
+                            .map((img: IImage) => completeImage(img, true));
+                        const base = url.split("&next=")[0].split("&prev=")[0];
+                        const meta = data.meta || {};
+                        const ret: IParsedSearch = { images };
+                        if (meta.next) {
+                            ret.urlNextPage = base + "&next=" + meta.next;
+                        }
+                        if (meta.prev) {
+                            ret.urlPrevPage = base + "&prev=" + meta.prev;
+                        }
+                        return ret;
+                    }
+                    return { error: "Unexpected response from the server" };
                 },
             },
             details: {
