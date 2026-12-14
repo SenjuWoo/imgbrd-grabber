@@ -2,6 +2,12 @@
 
 Release notes of Grabber Woo Edit, newest first. Upstream history: [Bionus/imgbrd-grabber releases](https://github.com/Bionus/imgbrd-grabber/releases).
 
+## 7.26.0
+
+### Fixed
+- **Sankaku search works again.** idol.sankakucomplex.com now answers through the keyset API its web app uses: posts that need an account are skipped instead of showing as broken pictures, and Next follows the server's page cursor. The old HTML listing it used before is gone from the site, so the source no longer comes back empty for every search.
+- **E621's HTML API reads the current page markup again.** The site changed its article attributes, so the Regex API found no pictures at all; with the JSON API unavailable (rate limit, refusal) e621 contributed nothing. The page count comes from the new pagination too.
+
 ## 7.25.0
 
 ### Added
